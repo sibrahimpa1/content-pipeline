@@ -48,6 +48,15 @@ def run():
     first = s.publish_due(6, 23)
     again = s.publish_due(6, 23)
     g["A rate limit is retried and nothing posts twice"] = "P-01" in first and not again and sum(1 for o in s.outbox if o["post"] == "P-01" and o["status"] == "sent") == 1
+    s2 = Studio()
+    s2.submit("P-08", "nora"); s2.approve("P-08", "sam"); s2.schedule("P-08", "sam", 5, 11)
+    from .data import BRAND
+    BRAND["banned"].append("tools")
+    try:
+        held = s2.publish_due(6, 23) == [] and s2.posts["P-08"]["status"] == "changes_requested"
+    finally:
+        BRAND["banned"].remove("tools")
+    g["A rule added after approval stops the post at send time"] = held
     th = brand.split_thread(RECORDED["P-05"]["text"])
     g["X threads fit 280 characters and keep every word"] = all(len(t) <= 280 for t in th) and \
         re.sub(r"\s\d+/\d+$", "", " ".join(re.sub(r"\s\d+/\d+$", "", t) for t in th)).split() == RECORDED["P-05"]["text"].split()

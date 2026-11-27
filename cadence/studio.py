@@ -226,6 +226,11 @@ class Studio:
                 p["status"] = "changes_requested"
                 self._log("publisher", "held: approvals don't match the current version", post=p["id"])
                 continue
+            if any(i["severity"] == "block" for i in brand.check(p)):
+                p["status"], p["slot"] = "changes_requested", None
+                p["comments"].append({"by": "publisher", "text": "Held at send time: the post breaks a brand rule added after it was approved."})
+                self._log("publisher", "held: breaks a brand rule added after approval", post=p["id"])
+                continue
             key = f"{p['id']}-v{p['version']}"
             if any(o["idempotency_key"] == key and o["status"] == "sent" for o in self.outbox):
                 continue
