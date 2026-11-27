@@ -509,7 +509,7 @@ pre.code{background:var(--ink);color:#e4e4e7;border-radius:12px;padding:14px 16p
   }
   function preview(p, v) {
     var text = p.text;
-    function linky(t) { return esc(t).replace(/https?:\/\/\S+/g, function (u) { return '<a href="#">' + u.replace(/\?.*$/, "").replace("https://", "") + "</a>"; }).replace(/#\w+/g, function (h) { return '<span class="tag">' + h + "</span>"; }); }
+    function linky(t) { return t.split(/(https?:\/\/\S+|#\w+)/).map(function (part, i) { if (i % 2 === 0) return esc(part); return part[0] === "#" ? '<span class="tag">' + esc(part) + "</span>" : '<a href="#">' + esc(part.replace(/\?.*$/, "").replace("https://", "")) + "</a>"; }).join(""); }
     if (p.channel === "x") {
       return '<div class="pv x">' + v.thread.map(function (t) { var body = t.replace(/https?:\/\/\S+/g, "x".repeat(23)); return '<div class="tw"><span class="brandav" style="background:var(--ink);color:#fff;display:grid;place-items:center;font-weight:800">F</span><div><b style="font-size:14px">Fieldnote</b> <span class="muted small">@fieldnote · now</span><div class="tx">' + linky(t) + '</div><div class="cnt" style="color:' + (body.length > 280 ? "var(--bad)" : "") + '">' + body.length + "/280</div></div></div>"; }).join("") + "</div>";
     }
@@ -615,7 +615,10 @@ pre.code{background:var(--ink);color:#e4e4e7;border-radius:12px;padding:14px 16p
       best.sort(function (a, b) { return b[0] - a[0]; });
       h += '<div class="card p"><h3 style="margin-bottom:10px">' + chip(c) + "</h3>" + g + '</div><div class="small" style="margin-top:12px"><b>Peaks:</b> ' + best.slice(0, 3).map(function (x) { return S.week.days[x[1]].split(" ")[0] + " " + hh(x[2]); }).join(", ") + "</div></div>";
     });
-    return h + "</div></div></div>";
+    var sch = list().filter(function (p) { return p.slot; }).sort(function (a, b) { return a.slot[0] - b.slot[0] || a.slot[1] - b.slot[1]; });
+    h += '</div><div class="card" style="margin-top:16px"><div style="padding:16px 18px 4px"><h3>This week\'s plan</h3><div class="small muted">Every scheduled post, how close its slot is to the channel\'s best hour, and the next best free slot if you want to move it.</div></div><table class="t"><tr><th>Post</th><th>Channel</th><th>Slot</th><th>Engagement</th><th>Next best free</th></tr>' +
+      (sch.length ? sch.map(function (p) { var alt = bestSlots(p, 2).filter(function (b) { return !(b.day === p.slot[0] && b.hour === p.slot[1]); })[0]; return '<tr><td><a href="#post/' + p.id + '">' + p.id + "</a> " + esc(p.angle) + "</td><td>" + chip(p.channel) + "</td><td>" + esc(S.week.days[p.slot[0]]) + " " + hh(p.slot[1]) + "</td><td><b>" + Math.round(engagement(p.channel, p.slot[0], p.slot[1]) * 100) + "%</b> of peak</td><td>" + (alt ? esc(S.week.days[alt.day].split(" ")[0]) + " " + hh(alt.hour) + " · " + Math.round(alt.engagement * 100) + "%" : "—") + "</td></tr>"; }).join("") : '<tr><td colspan="5" class="muted">Nothing scheduled yet.</td></tr>') + "</table></div>";
+    return h + "</div></div>";
   }
   function outbox() {
     var h = '<div class="scroll"><div class="wrap"><div style="display:flex;align-items:flex-end;gap:14px"><div><h1 class="h1">Outbox</h1><p class="sub">What the publisher sends to each channel\'s API (mocked here). Every request carries an idempotency key, so a retry never posts twice. A post whose approvals don\'t match its current version is held.</p></div><button class="btn hot" data-act="publish" style="margin-left:auto">Run the week</button></div>';
