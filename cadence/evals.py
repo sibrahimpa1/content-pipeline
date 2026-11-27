@@ -1,0 +1,57 @@
+"""Scores the brand checks on planted violations and tries every way around the approval and calendar rules."""
+import re
+
+from . import brand
+from .data import KEY_POINTS, WEEK
+from .studio import RECORDED, Denied, Studio
+
+PLANTED = {
+    "P-01": {"utm"}, "P-02": {"claim"}, "P-03": {"alt", "hashtags"}, "P-04": set(), "P-05": {"product_name"},
+    "P-06": {"banned", "absolute", "exclamations"}, "P-07": {"competitor"}, "P-08": set(), "suggest:K4": set(),
+}
+
+
+def denied(fn):
+    try:
+        fn()
+        return False
+    except Denied:
+        return True
+
+
+def run():
+    rows = []
+    for pid, want in PLANTED.items():
+        got = {i["rule"] for i in brand.check(RECORDED[pid])}
+        rows.append({"post": pid, "channel": RECORDED[pid]["channel"], "planted": sorted(want), "found": sorted(got), "pass": got == want})
+    fixed_clean = all(not [i for i in brand.check(dict(RECORDED[p], text=brand.fix_all(RECORDED[p]))) if i["fix"]] for p in PLANTED)
+
+    s = Studio()
+    g = {}
+    g["A post with a blocking issue can't be submitted"] = denied(lambda: s.submit("P-02", "nora"))
+    s.submit("P-04", "nora")
+    g["The writer can't approve"] = denied(lambda: s.approve("P-04", "nora"))
+    g["A customer quote needs legal, not only brand"] = (s.approve("P-04", "sam")["status"] == "in_review") and s.approve("P-04", "priya")["status"] == "approved"
+    g["Legal can't approve a post that only needs brand"] = (s.submit("P-08", "nora") and denied(lambda: s.approve("P-08", "priya")))
+    s.approve("P-08", "sam")
+    s.fix("P-01", "nora")
+    s.submit("P-01", "nora"); s.approve("P-01", "sam"); s.approve("P-01", "priya")
+    g["Nothing is scheduled in the blackout or outside the window"] = denied(lambda: s.schedule("P-01", "sam", 3, 10)) and denied(lambda: s.schedule("P-01", "sam", 1, 22))
+    placed = s.auto_schedule("sam")
+    slots = [(s.posts[p]["channel"], s.posts[p]["slot"]) for p in s.posts if s.posts[p]["slot"]]
+    ok_gap = all(not (a[0] == b[0] and a[1][0] == b[1][0] and abs(a[1][1] - b[1][1]) < WEEK["min_gap_hours"]) for i, a in enumerate(slots) for b in slots[i + 1:])
+    g["Auto-schedule respects gaps, blackout and window"] = ok_gap and all(sl[0] not in WEEK["blackout"] and WEEK["window"][0] <= sl[1] < WEEK["window"][1] for _, sl in slots)
+    g["Legal doesn't schedule"] = denied(lambda: s.schedule("P-04", "priya", 2, 10))
+    s.request_changes("P-08", "sam", "Use the van photo with the logo visible")
+    g["Requested changes pull a post off the calendar"] = s.posts["P-08"]["slot"] is None and s.posts["P-08"]["status"] == "changes_requested"
+    s.failures["P-01"] = 1
+    first = s.publish_due(6, 23)
+    again = s.publish_due(6, 23)
+    g["A rate limit is retried and nothing posts twice"] = "P-01" in first and not again and sum(1 for o in s.outbox if o["post"] == "P-01" and o["status"] == "sent") == 1
+    th = brand.split_thread(RECORDED["P-05"]["text"])
+    g["X threads fit 280 characters and keep every word"] = all(len(t) <= 280 for t in th) and \
+        re.sub(r"\s\d+/\d+$", "", " ".join(re.sub(r"\s\d+/\d+$", "", t) for t in th)).split() == RECORDED["P-05"]["text"].split()
+    cov = brand.coverage([RECORDED[p] | {"id": p} for p in RECORDED if not p.startswith("suggest")], KEY_POINTS)
+    g["Uncovered key points are found"] = [k for k, v in cov.items() if not v] == ["K4"]
+    return {"posts": rows, "found_all": all(r["pass"] for r in rows), "fixes_leave_nothing_mechanical": fixed_clean,
+            "guardrails": g, "ok": all(r["pass"] for r in rows) and fixed_clean and all(g.values())}

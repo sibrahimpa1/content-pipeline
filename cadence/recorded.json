@@ -1,0 +1,20 @@
+{
+  "P-01": {"channel": "linkedin", "angle": "The headline number",
+    "text": "New technicians at the 40 field service teams we studied used to need 9 days before running a job alone. This year the median was 5.5 days.\n\nThe teams didn't buy new software. They planned the first week instead, starting with a ride-along on day two and a library of the 25 most common jobs. Teams that used all three of the habits we found saw 31% fewer callbacks in the first month.\n\nThe full write-up: https://fieldnote.example/blog/first-week\n\n#FieldService #Onboarding"},
+  "P-02": {"channel": "x", "angle": "One stat for X",
+    "text": "Field service teams cut technician onboarding by 50% with three habits and no new tools. https://fieldnote.example/blog/first-week?utm_source=x&utm_medium=social&utm_campaign=first-week"},
+  "P-03": {"channel": "instagram", "angle": "Day two, in pictures", "image": "ride-along.jpg", "alt": "",
+    "text": "Day two of a new technician's first week: a ride-along with a senior tech, on real jobs, with the customer told in advance. 🚐\n\nIt's one of three habits that got new hires working on their own in 5.5 days instead of 9. Link in bio.\n\n#FieldService #Technicians #Onboarding #HVAC #Plumbing #Trades #SmallBusiness #Training #Mentoring"},
+  "P-04": {"channel": "linkedin", "angle": "Customer voice",
+    "text": "“We stopped throwing people in at the deep end. Our new hires are on their own by Friday, and our customers notice.” Rina Osei, operations lead at Northbank Heating.\n\nNorthbank was one of 40 teams in our study of a technician's first week. What they changed, and what it did to callbacks: https://fieldnote.example/blog/first-week?utm_source=linkedin&utm_medium=social&utm_campaign=first-week\n\n#FieldService"},
+  "P-05": {"channel": "x", "angle": "How the job library works",
+    "text": "New techs spend a lot of their first week on the phone with dispatch asking how a job is done. The teams in our study fixed that before day one. They pre-loaded a library with the 25 most common jobs already written up, so a new hire can look it up on site. The job library in FieldNote now ships with those 25 jobs as templates you can edit for your own trade. The study: https://fieldnote.example/blog/first-week?utm_source=x&utm_medium=social&utm_campaign=first-week"},
+  "P-06": {"channel": "linkedin", "angle": "Callbacks",
+    "text": "Want fewer callbacks? This is a game-changer!! Teams that plan a technician's first week are guaranteed fewer callbacks: 31% fewer in the first month in our study.\n\nhttps://fieldnote.example/blog/first-week?utm_source=linkedin&utm_medium=social&utm_campaign=first-week"},
+  "P-07": {"channel": "x", "angle": "Ride-along tip",
+    "text": "Unlike Dispatchly-style shadowing, a planned ride-along on day two tells the customer in advance. Small thing, big difference. https://fieldnote.example/blog/first-week?utm_source=x&utm_medium=social&utm_campaign=first-week"},
+  "P-08": {"channel": "instagram", "angle": "The number", "image": "five-and-a-half.jpg", "alt": "A large card reading 5.5 days next to a technician's van",
+    "text": "9 days → 5.5 days.\n\nThat's how long new technicians needed before running a job on their own, before and after 40 teams planned their first week. Three habits, no new tools. Link in bio.\n\n#FieldService #Onboarding #Technicians"},
+  "suggest:K4": {"channel": "linkedin", "angle": "The day-five buddy check-in",
+    "text": "The cheapest onboarding habit in our study: a buddy check-in on day five.\n\nA short, planned conversation with a peer catches the questions new technicians are too shy to ask a manager. It was one of three habits behind a first week that took 5.5 days instead of 9.\n\nhttps://fieldnote.example/blog/first-week?utm_source=linkedin&utm_medium=social&utm_campaign=first-week\n\n#FieldService #Onboarding"}
+}

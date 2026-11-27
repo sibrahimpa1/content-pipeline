@@ -1,0 +1,3 @@
+# The core uses only the standard library; tests need Node.js 18+ for the parity check.
+pytest>=7
+# Live drafting: anthropic>=1,<2
