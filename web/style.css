@@ -211,3 +211,25 @@ pre.code{background:var(--ink);color:#e4e4e7;border-radius:12px;padding:14px 16p
 @media (max-width:1100px){.ed{grid-template-columns:1fr 1fr}.ed-col.side{grid-column:1/-1}.two,.grid3{grid-template-columns:1fr}.cal{grid-template-columns:1fr}.tray{max-height:30vh}}
 @media (max-width:720px){.views{overflow:auto;max-width:100%}.bar{flex-wrap:wrap}.ed{grid-template-columns:1fr}.kpis{grid-template-columns:1fr 1fr}}
 .word[data-fact]{cursor:pointer}.word[data-fact]:hover{background:var(--hot-soft);color:var(--hot-2)}
+
+/* Results and Admin */
+.kpis.five{grid-template-columns:repeat(5,minmax(0,1fr))}
+.okc{color:var(--ok)}.badc{color:var(--bad)}.warnc{color:var(--warn)}
+table.t .r{text-align:right}table.t .c{text-align:center}table.t .nw{white-space:nowrap}
+.ratio{display:flex;align-items:center;gap:10px}.ratio b{font-size:13px;min-width:44px}
+.rb{position:relative;flex:1;max-width:160px;height:8px;border-radius:5px;background:var(--sunk)}
+.rb i{position:absolute;left:0;top:0;bottom:0;border-radius:5px}
+.rb s{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--ink-3);text-decoration:none}
+.mv{display:grid;grid-template-columns:1fr auto 1fr;gap:14px;align-items:center;background:var(--sunk);border-radius:var(--r-sm);padding:14px 16px}
+.mv>div{display:flex;flex-direction:column;gap:3px}.mv b{font-size:16px}.mv .arr{font-size:22px;color:var(--ink-3)}
+.jr{padding:10px 0;border-top:1px solid var(--line-2)}.jr:first-of-type{border-top:0}
+.quote{margin-top:10px;padding:10px 12px;border-left:3px solid var(--ig);background:var(--ig-soft);border-radius:0 var(--r-sm) var(--r-sm) 0}
+.audit{display:flex;flex-direction:column}
+.arow{display:grid;grid-template-columns:120px 170px 1fr 100px;gap:12px;padding:8px 0;border-top:1px solid var(--line-2);font-size:13px;align-items:start}
+.arow:first-child{border-top:0}.arow .act{font-family:var(--mono);font-size:12px}
+pre.logs{max-height:300px;overflow:auto;font-size:11.5px;line-height:1.55;white-space:pre-wrap;word-break:break-all;margin:8px 0 0}
+table.mx th.c{font-size:10px}
+span.code,td.code{font-family:var(--mono);font-size:12px}
+.views a,.camp,.team .who,.team .wl{white-space:nowrap}
+.views a{padding:6px 11px}
+@media (max-width:1500px){.camp small,.team .wl,.team .who small{display:none}}

@@ -1,0 +1,8 @@
+services:
+  cadence:
+    build: .
+    ports: ["8007:8000"]
+    env_file: [.env]
+    environment:
+      CADENCE_DB: /app/var/service.db
+    volumes: ["./var:/app/var"]

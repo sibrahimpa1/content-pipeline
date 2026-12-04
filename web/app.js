@@ -137,7 +137,7 @@
   function queueFor(u) { var r = U[u].role; return list().filter(function (p) { return p.status === "in_review" && B.requires(p).indexOf(r) >= 0 && !p.approvals[r]; }); }
   function bar() {
     var mine = role() === "writer" ? list().filter(function (p) { return p.status === "changes_requested" || (p.status === "draft" && view(p).blocked); }).length : queueFor(S.as).length;
-    var tabs = [["calendar", "Calendar"], ["queue", role() === "writer" ? "To fix" : "To review", mine], ["source", "Source"], ["brand", "Brand kit"], ["insights", "Best times"], ["outbox", "Outbox"], ["evals", "Evals"]];
+    var tabs = [["calendar", "Calendar"], ["queue", role() === "writer" ? "To fix" : "To review", mine], ["source", "Source"], ["brand", "Brand kit"], ["insights", "Best times"], ["outbox", "Outbox"], ["results", "Results"], ["admin", "Admin"], ["evals", "Evals"]];
     return '<header class="bar"><div class="logo">Cadence<i></i></div><div class="camp"><span class="dot" style="background:var(--hot)"></span>First-week campaign <small>· 30 Nov – 6 Dec · Fieldnote</small></div><nav class="views">' +
       tabs.map(function (t) { return '<a href="#' + t[0] + '" class="' + (S.route === t[0] || (t[0] === "calendar" && S.route === "post") ? "on" : "") + '">' + t[1] + (t[2] ? '<span class="n">' + t[2] + "</span>" : "") + "</a>"; }).join("") +
       '</nav><div class="team"><span class="wl">Working as</span>' + Object.keys(U).map(function (u) { return '<button data-as="' + u + '" class="' + (u === S.as ? "on" : "") + '" title="' + esc(U[u].name + " · " + U[u].title) + '">' + av(u) + "</button>"; }).join("") +
@@ -318,7 +318,7 @@
 
   // ---------- render ----------
   function render() {
-    var v = { calendar: calendar, post: editor, queue: queue, source: source, brand: brandKit, insights: insights, outbox: outbox, evals: evals }[S.route] || calendar;
+    var v = { calendar: calendar, post: editor, queue: queue, source: source, brand: brandKit, insights: insights, outbox: outbox, evals: evals, results: function () { return window.CadenceOps.results(D); }, admin: function () { return window.CadenceOps.admin(D); } }[S.route] || calendar;
     $("#app").innerHTML = bar() + '<div class="main">' + v() + "</div>";
     var tx = $("#tx");
     if (tx) {

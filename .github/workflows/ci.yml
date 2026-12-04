@@ -23,7 +23,7 @@ jobs:
         with:
           node-version: "20"
       - run: pip install -r requirements.txt
-      - name: Tests (brand rules, workflow, calendar, publisher, browser parity)
+      - name: Tests (brand rules, workflow, calendar, publisher, service, API, browser parity)
         run: python -m pytest -q
       - name: Evals
         run: python -m cadence eval

@@ -1,4 +1,4 @@
-# Cadence: one article, every channel, on brand
+# Cadence: AI social media content automation, from one article to every channel, on brand
 
 Cadence turns one article into posts for LinkedIn, Instagram and X. Claude drafts them, and code checks every post against the brand kit as you type: every number must come from the article, banned words, absolute claims and competitor names are blocked, and hashtags, emoji, product spelling and link tracking are fixed in one click. Code decides who must approve each post: brand always, and legal when a post quotes a customer or states a percentage. Approved posts go into a week calendar at the best times for each channel's audience, within the team's calendar rules. A publisher retries rate limits without posting twice, and it holds any post that no longer passes review when it's due.
 
@@ -10,7 +10,9 @@ The demo is a made-up campaign for Fieldnote (a field service scheduling tool) i
 - drag posts onto the week, or press Auto-schedule;
 - ask Claude for a post about the one key point nothing covers yet;
 - add a banned word and watch it hit every post;
-- run the publisher.
+- run the publisher;
+- open **Results** for the week as the service ran it: results against forecast, a post moved because of what they showed, and a rule change that pulled a post back days early;
+- open **Admin** for jobs, retries, roles, integrations, the audit chain and logs.
 
 ![The campaign week: approved posts waiting, the calendar, and what's blocked](docs/screenshots/calendar.png)
 
@@ -25,6 +27,25 @@ The demo is a made-up campaign for Fieldnote (a field service scheduling tool) i
 - **A publisher you can trust.** Every request carries an idempotency key (`P-01-v3`), so a retry after a rate limit never posts twice. At send time it re-checks approvals and the current brand rules, and holds a post if either changed after review.
 - **A brand kit people can edit.** The brand lead adds or removes banned words and competitors, and every post is re-checked at once.
 
+## The service
+
+Behind the studio is a production-shaped service (`cadence/service.py`, `cadence/platform/`), run here through one campaign week with a fake clock:
+
+- **Publishing is a job per post**, keyed by post, version and slot, and held until the slot. At send time it checks again that the approvals match the current version and that the post passes the current brand kit. A rate limit retries with the same idempotency key, so nothing posts twice; an expired channel token waits in the error queue until an admin reconnects the channel.
+- **Results against forecast.** A day after a post goes out, its results are pulled and compared with the forecast its slot was chosen on. The best-time model learns from the gap, and posts still waiting are checked against what it learned. When a free slot now looks clearly better, the brand lead gets a proposal to move the post; nothing moves on its own.
+- **Rule changes reach posts early.** When the brand lead bans a word, every post in review, approved or scheduled is rechecked at once. Posts that now break a rule go back to the writer with a note, and their publish jobs stand down, days before send time.
+- **A weekly report** to Slack and email: what went out, what was held, results against forecast, and which key points of the article reached each channel.
+- **Roles and a hash-chained audit log**, adapters with mocks for LinkedIn, Instagram, X, Slack, email and Claude, **structured JSON logs**, SQLite for jobs and state, and a FastAPI service.
+
+![Results: engagement against forecast, a post moved, a rule change](docs/screenshots/results.png)
+
+| Role | Can |
+|---|---|
+| Writer | Edit and submit posts, queue the week |
+| Brand lead | Approve, schedule and queue, edit the brand kit, accept or decline moves, send the report |
+| Legal | Approve posts with quotes or percentages |
+| Admin | Reconnect channels, manage the error queue and settings, send the report |
+
 ## Run it
 
 ```bash
@@ -33,6 +54,23 @@ python -m cadence eval    # planted brand problems + every guardrail
 python -m cadence site    # rebuild the live demo
 pip install -r requirements.txt && python -m pytest -q
 ```
+
+The service, with Docker:
+
+```bash
+cp .env.example .env      # channel tokens, Slack, SMTP; the demo needs none
+docker compose up --build # http://localhost:8007/docs
+```
+
+| Endpoint | What it does |
+|---|---|
+| `GET /api/posts` | Every post with its checks, approvals and slot (`X-User` stands in for your SSO) |
+| `POST /api/posts/{id}/submit\|approve`, `POST /api/posts/{id}/schedule` | The review flow and the calendar rules |
+| `POST /api/week/queue` | A publish job per scheduled post, held to its slot; safe to press twice |
+| `POST /api/brand/banned` | Ban a word; every post in flight is rechecked |
+| `GET /api/results`, `/api/proposals`, `/api/reports`; `POST /api/proposals/{id}/accept\|decline` | Results, moves and the weekly report |
+| `POST /api/channels/{name}/reconnect` | After a token expired; retries that channel's failed jobs |
+| `GET /api/jobs`, `/api/errors`, `/api/audit`, `/api/logs`, `/api/health`; `POST /api/errors/{job}/retry\|drop`, `PUT /api/settings/{key}` | Admin |
 
 Python 3.9+ with the standard library. The tests also need Node.js, to check that the editor's brand rules match Python's. No API key is needed: Claude's drafts are recorded in `cadence/recorded.json`. Swap `Studio`'s recorded drafts for live calls and its publisher for Buffer, LinkedIn, the Instagram Graph API or X (see `.env.example`), and the rest stays the same.
 
@@ -43,6 +81,7 @@ Python 3.9+ with the standard library. The tests also need Node.js, to check tha
 | Brand rules | `cadence/brand.py` | Every check with its span in the text, the one-click fixes, the score, who must approve, coverage, thread splitting |
 | Studio | `cadence/studio.py` | Post states, roles, edits that reset approvals, calendar rules, best slots and auto-schedule, the publisher with retries and send-time checks |
 | Data | `cadence/data.py` | The made-up article, key points, brand kit, team and week |
+| Service | `cadence/service.py`, `cadence/api.py` | Publish jobs held to their slots, send-time checks, results against forecast and the learned best times, move proposals, the brand recheck, the weekly report, roles and the audit log |
 | Evals | `cadence/evals.py` | Each draft has brand problems planted in it, and the checks must find exactly those. Then every way around review and the calendar is tried. |
 | Editor rules | `web/brand.js` | A port of `brand.py` for live checks. `tests/test_parity.py` runs both on the same posts and requires identical results |
 
