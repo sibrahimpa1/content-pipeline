@@ -27,7 +27,7 @@
   P.B = function () { return Brand.make(this.kit(), null, this.d.url, this.d.campaign); };
   P.ids = function () { return Object.keys(this.posts).sort(); };
   P.post = function (pid) { return this.posts[pid] || deny("no post " + pid); };
-  P._log = function (who, what, kw) { this.log.push(Object.assign({ seq: (this.log.length ? this.log[this.log.length - 1].seq : 0) + 1, who: who, what: what }, kw || {})); if (this.log.length > 1000) this.log.shift(); };
+  P._log = function (who, what, kw) { this.log.push(Object.assign({ seq: (this.log.length ? this.log[this.log.length - 1].seq : 0) + 1, at: this._clock(), who: who, what: what }, kw || {})); if (this.log.length > 1000) this.log.shift(); };
   P._sending = function (p) { if (p.sending) deny(p.id + " is being sent right now"); };
   P.role = function (u) { return this.users[u] ? this.users[u].role : deny(u + " has no role in the studio"); };
   P.covers = function (p) { var low = p.text.toLowerCase(); return this.ledger.key_points.filter(function (k) { return k.anchors.some(function (a) { return low.indexOf(a.toLowerCase()) >= 0; }); }).map(function (k) { return k.id; }); };
@@ -279,7 +279,7 @@
     } else deny("unknown plan " + kind);
     out.moves.sort(function (a, b) { return (a.to === null) - (b.to === null) || (a.to || 0) - (b.to || 0) || (a.id < b.id ? -1 : 1); });
     out.moves.forEach(function (m) { m.base = s._base(m.id); });
-    return Object.assign(out, { kind: kind, start: o.start === undefined ? null : o.start, rules: o.rules || {} });
+    return Object.assign(out, { kind: kind, start: o.start === undefined ? null : o.start, channels: o.channels || null, rules: o.rules || {} });
   };
   P.displaced = function (start, channels) {
     var s = this, lim = this._clock();
@@ -301,7 +301,7 @@
         if (p.status === "in_review") p.hold = Planner.sl(m.to); else { p.slot = Planner.sl(m.to); p.status = "scheduled"; }
       });
     } catch (e) { this.load(before); throw e; }
-    if (plan.kind === "resume") this.displaced().forEach(function (i) { s.posts[i].slot = null; s.posts[i].status = "approved"; });
+    if (plan.kind === "resume") this.displaced(null, plan.channels).forEach(function (i) { s.posts[i].slot = null; s.posts[i].status = "approved"; });
     var moved = moves.filter(function (m) { return m.to !== m.base[2]; }).map(function (m) { return m.id; });
     this._log(user, { plan: "planned", shift: "moved", resume: "resumed" }[plan.kind], { posts: moved });
     return { moved: moved, undo: undo };

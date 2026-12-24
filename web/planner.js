@@ -1,7 +1,7 @@
 // Port of cadence/planner.py and cadence/model.py. tests/test_parity.py requires the same plans, reasons and numbers.
 (function (root) {
   "use strict";
-  var MOVE_COST = 40, UNPLACED = -2000, NODES = 4000, BAD = -1000000;
+  var MOVE_COST = 40, UNPLACED = -2000, NODES = 120000, BAD = -1000000;
   var div = function (a, b) { return Math.floor(a / b); };
   function ab(s) { return s[0] * 24 + s[1]; }
   function sl(a) { return [div(a, 24), a % 24]; }
@@ -138,8 +138,9 @@
       return out;
     }
     var better = hours.filter(function (a) { return sc[a] > sc[to]; }).sort(function (a, b) { return sc[b] - sc[a] || a - b; });
-    if (!better.length) { out.why = "Best hour of the week on " + prob.names[p.channel]; return out; }
-    var a = better[0], no = whyNot(prob, p, a, others);
+    var ahead = better.filter(function (a) { return prob.now === null || a > prob.now; });
+    if (!ahead.length) { out.why = "Best hour " + (better.length ? "left" : "of the week") + " on " + prob.names[p.channel]; return out; }
+    var a = ahead[0], no = whyNot(prob, p, a, others);
     if (no.length) out.why = hhmm(days, sl(a)) + " is better, but " + no[0];
     else if (old === to) out.why = "Moving it gains too little";
     else {
@@ -170,7 +171,7 @@
   function r2(x) { return Math.round(x * 100) / 100; }
   function posterior(ratios) {
     var prec = 1 / (PRIOR * PRIOR) + ratios.length / (NOISE * NOISE);
-    var mean = ratios.reduce(function (s, r) { return s + Math.log(Math.max(r, 0.05)); }, 0) / (NOISE * NOISE) / prec, sd = Math.sqrt(1 / prec);
+    var mean = ratios.reduce(function (s, r) { return s + Math.log(Math.min(Math.max(r, 1 / 3), 3)); }, 0) / (NOISE * NOISE) / prec, sd = Math.sqrt(1 / prec);
     return { n: ratios.length, mean: mean, sd: sd, mult: r2(Math.exp(mean)), lo: r2(Math.exp(mean - Z80 * sd)), hi: r2(Math.exp(mean + Z80 * sd)) };
   }
   function phi(z) {

@@ -143,3 +143,47 @@ process.stdout.write(JSON.stringify(out));
         assert b[0] == a[0], st
         assert b[1] == a[1], st
     assert sum(isinstance(w[0], str) and w[0].startswith("denied") for w in want) > 8 and s.posts["P-08"]["version"] >= 1
+
+
+def test_exports_agree_and_cannot_run_as_formulas():
+    from cadence import exports
+    from cadence.studio import Studio
+    s = Studio()
+    s.posts["P-04"]["slot"], s.posts["P-01"]["hold"], s.posts["P-03"]["slot"] = [1, 9], [0, 8], [6, 11]
+    names = {c: v["name"] for c, v in BRAND["channels"].items()}
+    rows = [["=1+1", "+x", "-2", "@a", "\t=x"], ['a"b', "a,b", "a\nb", None, 5]]
+    js = node("""
+const X = require(process.argv[1] + '/exports.js'), i = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+process.stdout.write(JSON.stringify([X.ics(i.posts, i.week, i.names), X.csv(i.rows)]));
+""", {"posts": list(s.posts.values()), "week": s.week, "names": names, "rows": rows})
+    assert js == [exports.ics(s.posts.values(), s.week, names), exports.csv(rows)]
+    assert js[1].startswith("'=1+1,'+x,'-2,'@a,'\t=x")
+    assert js[0].count("BEGIN:VEVENT") == 3 and "DTSTART;TZID=Europe/Berlin:20261201T090000" in js[0] and "STATUS:TENTATIVE" in js[0]
+
+
+def test_the_demo_clock_sends_what_the_service_sends():
+    """web/ui.js plays the rest of the week in the browser. The service, given the same week, must do the same."""
+    from cadence.service import slot_ts
+    from cadence.midweek import midweek
+    from cadence.sitebuild import payload
+    from cadence.planner import ab
+    js = node("""
+const fs = require('fs'), w = process.argv[1];
+const el = { innerHTML: '', className: '' };
+global.document = { querySelector: () => el, querySelectorAll: () => [] };
+global.window = { CADENCE: JSON.parse(fs.readFileSync(0, 'utf8')), CadenceBrand: require(w + '/brand.js'), CadencePlanner: require(w + '/planner.js'),
+  CadenceExports: require(w + '/exports.js'), CadenceStudio: require(w + '/studio.js') };
+const run = new Function(fs.readFileSync(w + '/ui.js', 'utf8') + '; function render() {} advance(7 * 24 + 12); return [S.sim.sent, S.sim.results, S.sim.evidence, st.learned];');
+process.stdout.write(JSON.stringify(run())); process.exit(0);
+""", payload())
+    svc = midweek()
+    at = [slot_ts(1, 13)]
+    svc.s.clock = lambda: at[0]
+    while at[0] <= slot_ts(6, 11) + 25 * 3600:
+        svc.jobs.run_due()
+        at[0] += 1800
+    order = lambda rows: sorted((ab(r["slot"]), r["post"]) for r in rows)  # noqa: E731
+    assert order(js[0]) == order(svc.s.list("sent")) and len(js[0]) == 8
+    assert order(js[1]) == order(svc.s.list("result"))
+    assert js[2] == svc.s.setting("evidence")
+    assert js[3] == svc.studio.learned

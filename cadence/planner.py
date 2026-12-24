@@ -11,7 +11,7 @@ proven best (optimal: true), and when it hits the node limit it says so."""
 
 MOVE_COST = 40
 UNPLACED = -2000
-NODES = 4000
+NODES = 120000
 BAD = -10 ** 6
 
 
@@ -232,9 +232,11 @@ def explain(prob, p, slots):
             out["why"] = f"More room after {near[1]}"
         return out
     better = sorted((a for a in hours if sc[a] > sc[to]), key=lambda a: (-sc[a], a))
-    if not better:
-        out["why"] = f"Best hour of the week on {prob['names'][p['channel']]}"
+    ahead = [a for a in better if prob["now"] is None or a > prob["now"]]
+    if not ahead:
+        out["why"] = f"Best hour {'left' if better else 'of the week'} on {prob['names'][p['channel']]}"
         return out
+    better = ahead
     a = better[0]
     bad = why_not(prob, p, a, others)
     if bad:

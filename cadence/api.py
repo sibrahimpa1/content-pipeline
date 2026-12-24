@@ -27,6 +27,7 @@ local use only. A worker thread runs due jobs; stop the server and it finishes t
     GET  /api/results, /api/proposals, /api/reports
     POST /api/proposals/{id}/accept|decline
     POST /api/channels/{name}/reconnect          after a channel token expired; retries its dead jobs
+    GET  /api/week.ics, /api/audit.csv           the week for a calendar app; the audit log (admin)
     GET  /api/jobs, /api/errors, /api/audit, /api/logs, /api/health   (admin)
     POST /api/errors/{job}/retry|drop, PUT /api/settings/{key}, POST /api/worker/run
 """
@@ -38,11 +39,13 @@ from typing import Any, List, Literal, Optional
 
 try:
     from fastapi import Depends, FastAPI, HTTPException, Request
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse, Response
     from pydantic import BaseModel, Field, StrictInt
 except ImportError:  # pragma: no cover
     FastAPI = None
 
+from . import exports
+from .data import BRAND
 from .platform.auth import Forbidden, Tokens
 from .platform.store import Conflict
 from .service import Service
@@ -318,6 +321,18 @@ def make_app(svc, tokens=None, dev=False, worker=None):
     @app.post("/api/brand/banned", status_code=202)
     def banned(body: Word, user: str = Depends(caller)):
         return svc.add_banned(user, body.word, body.why)
+
+    @app.get("/api/week.ics")
+    def week_ics(user: str = Depends(caller)):
+        with svc.look() as st:
+            body = exports.ics(st.posts.values(), st.week, {c: v["name"] for c, v in BRAND["channels"].items()})
+        return Response(body, media_type="text/calendar", headers={"Content-Disposition": 'attachment; filename="cadence-week.ics"'})
+
+    @app.get("/api/audit.csv")
+    def audit_csv(user: str = Depends(admin)):
+        rows = [["seq", "at", "actor", "role", "action", "target", "detail", "hash"]]
+        rows += [[e[k] for k in rows[0]] for e in svc.audit.entries(limit=5000)]
+        return Response(exports.csv(rows), media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="cadence-audit.csv"'})
 
     @app.get("/api/results")
     def results(user: str = Depends(caller)):

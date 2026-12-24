@@ -226,7 +226,8 @@ class Service:
                     raise Denied("that isn't a resume plan")
                 moved = st.apply_plan(user, data, only)["moved"]
                 self.s.put("plan", plan_id, data, status="applied", expect_version=pl["_version"])
-            for i in st.displaced():
+            mine = next((p["channels"] for p in st.pauses if p["id"] == pause_id), None)
+            for i in st.displaced(channels=mine):  # another pause keeps what it holds
                 st.posts[i]["slot"], st.posts[i]["status"] = None, "approved"
             st.resume(user, pause_id)
             self.audit.record(user, "sending.resumed", f"pause:{pause_id}", {"moved": moved}, USERS[user]["role"])

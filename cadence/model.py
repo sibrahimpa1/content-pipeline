@@ -6,11 +6,12 @@ on. Each peak has a multiplier with a prior of 1 (log-normal, sd 0.30) and singl
 import math
 
 PRIOR_SD, NOISE_SD, Z80 = 0.30, 0.45, 1.2816
+CAP = 3  # one post counts for at most three times better or worse than its forecast
 
 
 def posterior(ratios):
     prec = 1 / PRIOR_SD ** 2 + len(ratios) / NOISE_SD ** 2
-    mean = sum(math.log(max(r, 0.05)) for r in ratios) / NOISE_SD ** 2 / prec
+    mean = sum(math.log(min(max(r, 1 / CAP), CAP)) for r in ratios) / NOISE_SD ** 2 / prec
     sd = math.sqrt(1 / prec)
     return {"n": len(ratios), "mean": mean, "sd": sd, "mult": round(math.exp(mean), 2),
             "lo": round(math.exp(mean - Z80 * sd), 2), "hi": round(math.exp(mean + Z80 * sd), 2)}

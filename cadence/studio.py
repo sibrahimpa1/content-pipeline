@@ -95,7 +95,7 @@ class Studio:
                 "drafted_by": by, "claude_text": text, "history": [{"version": 1, "text": text, "alt": d.get("alt"), "by": by, "note": "First draft"}]}
 
     def _log(self, who, what, **kw):
-        self.log.append({"seq": (self.log[-1]["seq"] if self.log else 0) + 1, "who": who, "what": what, **kw})
+        self.log.append({"seq": (self.log[-1]["seq"] if self.log else 0) + 1, "at": self._clock(), "who": who, "what": what, **kw})
         del self.log[:-1000]  # the audit log keeps everything
 
     def _not_sending(self, p):
@@ -482,7 +482,7 @@ class Studio:
         for m in out["moves"]:
             p = self.posts[m["id"]]
             m["base"] = [p["status"], p["version"], planner.ab(p["slot"] or p["hold"]) if p["slot"] or p["hold"] else None]
-        return dict(out, kind=kind, start=start, rules=rules or {})
+        return dict(out, kind=kind, start=start, channels=channels, rules=rules or {})
 
     def displaced(self, start=None, channels=None):
         """Scheduled posts whose time has passed, or comes before the given hour."""
@@ -515,7 +515,7 @@ class Studio:
             self.load(before)
             raise
         if plan["kind"] == "resume":  # whatever got no new slot must not stay on the calendar in the past
-            for i in self.displaced():
+            for i in self.displaced(channels=plan.get("channels")):
                 self.posts[i]["slot"], self.posts[i]["status"] = None, "approved"
         moved = [m["id"] for m in moves if m["to"] != m["base"][2]]
         self._log(user, {"plan": "planned", "shift": "moved", "resume": "resumed"}[plan["kind"]], posts=moved)

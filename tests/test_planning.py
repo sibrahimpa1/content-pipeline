@@ -190,6 +190,19 @@ def test_resuming_without_a_plan_never_bursts():
     assert ads["X"].live == [] and svc.studio.posts["P-05"]["status"] == "approved"
 
 
+def test_resuming_one_pause_leaves_what_another_pause_holds():
+    svc, clock, _ = make()
+    ready(svc, "P-05", "P-04")
+    svc.act("sam", "schedule", "P-05", 0, 12); svc.act("sam", "schedule", "P-04", 0, 9)
+    a = svc.act("sam", "pause", ["x"], "Wrong link")
+    svc.act("sam", "pause", ["linkedin"], "Outage")
+    clock[0] = S.slot_ts(0, 15)
+    pl = svc.preview("sam", "resume", channels=["x"])
+    assert [m["id"] for m in pl["moves"]] == ["P-05"]
+    svc.resume("sam", a["id"], pl["id"])
+    assert svc.studio.posts["P-04"]["slot"] == [0, 9] and svc.studio.paused("linkedin")
+
+
 # ---------------------------------------------------------------- claims
 
 def test_correcting_a_claim_reaches_every_post():
@@ -324,3 +337,8 @@ def test_the_api_plans_pauses_and_corrects():
     assert c.post("/api/claims/C5/correct", json={"value": "27%", "why": "Recount"}, headers=h).json()["pulled"] == ["P-01"]
     assert c.get("/api/posts/P-01/diff?a=1&b=2", headers=h).status_code == 200
     assert c.post("/api/claims/C99/correct", json={"value": "27%", "why": "x"}, headers=h).status_code == 404
+
+
+def test_one_freak_result_counts_for_no_more_than_the_cap():
+    assert model.posterior([40.0]) == model.posterior([3.0]) and model.posterior([0.001]) == model.posterior([1 / 3])
+    assert model.posterior([40.0])["mult"] < 1.5
