@@ -64,7 +64,7 @@ Requests need `Authorization: Bearer <token>`. The routes are listed at the top 
 ## Limits
 
 - Channel, Slack and email connections are simulated. The adapters define the calls, but no live client is included.
-- Claude's drafts are recorded in `cadence/recorded.json`.
+- The drafts are sample text in `cadence/recorded.json`, not live Claude output.
 - It handles one campaign week for one team, on SQLite.
 - The audit chain shows edits and gaps, but not entries cut from its end. Keep a copy elsewhere if that matters.
 
