@@ -13,6 +13,11 @@ EXTRA = [
     {"channel": "linkedin", "text": "We always ship 12 updates a week with Field note. Synergy. " + "word " * 300},
     {"channel": "instagram", "text": "No image here 😀😀😀😀😀😀😀 #one", "image": None},
     {"channel": "x", "text": "Thread test. " * 40},
+    {"channel": "linkedin", "text": "1,200 teams, 2,500,000 jobs, 1,2345 and ٥٠% #Österreich #büro #新しい #d (https://fieldnote.example/blog/first-week). A game\nchanger, a gamé"},
+    {"channel": "x", "text": "新しい技術者は最初の週に一人で仕事ができるようになります。" * 9 + " https://fieldnote.example/blog/first-week?utm_source=linkedin"},
+    {"channel": "x", "text": "One. Two!\n\nThree?  " * 20 + "z" * 700},
+    {"channel": "instagram", "text": "Nothing", "image": "a.jpg", "alt": "A Revolutionary Dispatchly van, always 31% off. “One two three four five six” Rina Osei"},
+    {"channel": "x", "text": "https://fieldnote.example/blog/first-week?utm_source=x then https://fieldnote.example/blog/first-week, https://fieldnote.example/blog/first-week-2"},
     {"channel": "linkedin", "text": "Hire 40% faster, in 9% of the time, with 40 teams and 5,5 days. Even in C++!"},
 ]
 
@@ -70,7 +75,7 @@ process.stdout.write(JSON.stringify([post.map(p => [p.n, p.mult, p.lo, p.hi]), p
 
 def test_claims_and_diffs_agree():
     from cadence import claims, versions
-    texts = ["9 days, 19 jobs, 9.5 and 9%, 0.9, then 9.", "“Our new hires are on their own by Friday” and 31% in 25 teams", "25 calls. Jobs 40", "5,5 days #40 1/2 https://a.b/40",
+    texts = ["9 days, 19 jobs, 9.5 and 9%, 0.9, then 9.", "“Our new hires are on their own by Friday” and 31% in 25 teams", "25 calls. Jobs 40", "5,5 days #40 1/2 https://a.b/40", "9 https://a.b/9/c #9 1/9 (9)", "1,200 teams 1200",
              "“Our new hires are fully on their own by Friday” Rina Osei"]
     js = node("""
 const B = require(process.argv[1] + '/brand.js'), i = JSON.parse(require('fs').readFileSync(0, 'utf8'));
@@ -94,6 +99,9 @@ STEPS = [
     ("priya", "correct_claim", "C5", "27", "Recount"), ("priya", "correct_claim", "C5", "27%", "Recount"), ("nora", "fix", "P-10"), ("nora", "fix", "P-01", "corrected"),
     ("nora", "restore", "P-01", 1), ("nora", "restore", "P-01", 77), ("priya", "withdraw_claim", "C6", "Left the company"), ("sam", "request_changes", "P-09", " "),
     ("sam", "request_changes", "P-09", "Shorter"), ("nora", "reopen", "P-08"), ("nora", "close_fix", "F9", "edited"), ("sam", "unschedule", "P-05"), ("omar", "schedule", "P-05", 4, 9),
+    ("nora", "submit", "P-05"), ("sam", "approve", "P-05", 99), ("LIVE", "P-01"), ("LIVE", "P-02"), ("sam", "correct_claim", "C2", "1,200", "The full sample"), ("sam", "correct_claim", "C2", "45", "Recount"),
+    ("nora", "close_fix", "F1", "edited"), ("sam", "correct_claim", "C2", "40", "It was right"), ("sam", "correct_claim", "C2", "41", "Again"), ("nora", "close_fix", "F2", "taken down"),
+    ("sam", "correct_claim", "C2", "42", "And again"), ("sam", "pause", ["x"], "Outage"), ("sam", "pause", ["x", "linkedin"], "Outage"),
 ]
 
 
@@ -109,6 +117,8 @@ def test_the_studio_agrees_step_by_step():
         if st[0] == "NOW":
             clock[0] = st[1]
             s.now = lambda: (int(clock[0] // 24), clock[0] % 24)
+        elif st[0] == "LIVE":
+            s.posts[st[1]]["status"] = "published"
         else:
             try:
                 if st[0] == "PLAN":
@@ -130,7 +140,7 @@ def test_the_studio_agrees_step_by_step():
 const {Studio, Denied} = require(process.argv[1] + '/studio.js'), i = JSON.parse(require('fs').readFileSync(0, 'utf8')), s = new Studio(i.data), out = [];
 for (const st of i.steps) {
   let res = null;
-  if (st[0] === 'NOW') s.nowAt = st[1];
+  if (st[0] === 'NOW') s.nowAt = st[1]; else if (st[0] === 'LIVE') s.posts[st[1]].status = 'published';
   else try {
     if (st[0] === 'PLAN') { res = s.makePlan(st[1], st[2], st[3]); try { res = [res, s.applyPlan(st[1], res)]; } catch (e) { if (!(e instanceof Denied)) throw e; res = [res, e.message]; } }
     else { const [user, op, ...a] = st, f = i.camel[op] || op, r = i.first.includes(op) ? s[f](user, ...a) : s[f](a[0], user, ...a.slice(1)); res = r.issues ? r.issues.map(x => x.rule) : r; }
@@ -142,6 +152,7 @@ process.stdout.write(JSON.stringify(out));
     for st, a, b in zip(STEPS, want, js):
         assert b[0] == a[0], st
         assert b[1] == a[1], st
+    assert [(f["was"], f["now"], f["how"]) for f in s.fixes] == [("40", "45", "edited"), ("45", "41", "taken down")]
     assert sum(isinstance(w[0], str) and w[0].startswith("denied") for w in want) > 8 and s.posts["P-08"]["version"] >= 1
 
 
@@ -159,6 +170,18 @@ process.stdout.write(JSON.stringify([X.ics(i.posts, i.week, i.names), X.csv(i.ro
     assert js == [exports.ics(s.posts.values(), s.week, names), exports.csv(rows)]
     assert js[1].startswith("'=1+1,'+x,'-2,'@a,'\t=x")
     assert js[0].count("BEGIN:VEVENT") == 3 and "DTSTART;TZID=Europe/Berlin:20261201T090000" in js[0] and "STATUS:TENTATIVE" in js[0]
+
+
+def test_calendar_files_agree_when_the_clocks_change():
+    from cadence import exports
+    weeks = [{"start": d, "tz": tz, "days": [""] * 7} for d, tz in (("2026-10-19", "Europe/Berlin"), ("2027-03-22", "Europe/Berlin"), ("2026-11-30", "Asia/Kolkata"), ("2026-10-26", "America/New_York"))]
+    posts = [{"id": "P-01", "channel": "x", "angle": "新しい 🚐", "text": "新しい技術者 🚐, " * 40, "slot": [6, 9], "hold": None}]
+    js = node("""
+const X = require(process.argv[1] + '/exports.js'), i = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+process.stdout.write(JSON.stringify(i.weeks.map(w => X.ics(i.posts, w, {x: 'X'}))));
+""", {"posts": posts, "weeks": weeks})
+    assert js == [exports.ics(posts, w, {"x": "X"}) for w in weeks]
+    assert "BEGIN:STANDARD\r\nDTSTART:20261025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100" in js[0] and "BEGIN:DAYLIGHT\r\nDTSTART:20270328T020000" in js[1]
 
 
 def test_the_demo_clock_sends_what_the_service_sends():

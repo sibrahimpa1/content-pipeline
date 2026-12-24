@@ -58,7 +58,10 @@ PAGE = ("icons.js", "art.js", "ui.js", "calendar.js", "board.js", "pages.js", "m
 
 def build(out=ROOT / "site" / "index.html"):
     html = (WEB / "index.html").read_text()
-    data = json.dumps(payload(), separators=(",", ":"), ensure_ascii=False).replace("<", "\\u003c")
+    src = "".join((WEB / f).read_text() for f in SCRIPTS + PAGE)
+    data = payload()
+    data["build"] = hashlib.sha256((src + json.dumps(data["state"], sort_keys=True)).encode()).hexdigest()[:12]
+    data = json.dumps(data, separators=(",", ":"), ensure_ascii=False).replace("<", "\\u003c")
     font = base64.b64encode((WEB / "fonts" / "figtree.woff2").read_bytes()).decode()
     app = "(function () {\n\"use strict\";\n" + "\n".join((WEB / f).read_text() for f in PAGE) + "\n})();"
     html = (html.replace("/*CSS*/", (WEB / "style.css").read_text().replace("/*FONT*/", "data:font/woff2;base64," + font))

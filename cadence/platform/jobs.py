@@ -24,12 +24,12 @@ class Jobs:
             return fn
         return wrap
 
-    def enqueue(self, kind, payload, key=None, max_attempts=4, delay=0.0):
+    def enqueue(self, kind, payload, key=None, max_attempts=4, delay=0.0, revive=True):
         now = self.s.clock()
         with self.s.tx():
             if key:
                 row = self.s.x("SELECT id, status FROM jobs WHERE idempotency_key=?", (key,)).fetchone()
-                if row and row["status"] == "dropped":  # someone dropped it and now asks for it again
+                if row and row["status"] == "dropped" and revive:  # someone dropped it and now asks for it again
                     self.s.x("UPDATE jobs SET status='queued', attempts=0, run_after=?, last_error=NULL, result=NULL, finished_at=NULL WHERE id=?", (now + delay, row["id"]))
                     return {"id": row["id"], "status": "queued", "duplicate": False}
                 if row:

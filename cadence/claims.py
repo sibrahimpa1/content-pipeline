@@ -6,7 +6,7 @@ channels a quoted person agreed to. Pure functions on plain data; web/brand.js p
 import copy
 import re
 
-NUM = re.compile(r"\d+(?:[.,]\d+)?%?")
+NUM = re.compile(r"\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?%?|\d+(?:[.,]\d+)?%?")  # 1,200 is a thousand and 5,5 a decimal
 SKIP = re.compile(r"https?://\S+|#\w+|\b\d+/\d+\b")   # links, hashtags and thread counters
 QUOTE = re.compile("[“\"]([^”\"]{12,})[”\"]")
 UNITS = ("day", "team", "job", "callback")            # what the article counts
@@ -15,6 +15,11 @@ UNITS = ("day", "team", "job", "callback")            # what the article counts
 def norm(s):
     s = re.sub(r"\s+", " ", s.replace("’", "'").replace("‘", "'")).strip().lower()
     return s.rstrip(".,!?;: ")
+
+
+def canon(n):
+    """One spelling per number: 1,200 is 1200 and 5,5 is 5.5."""
+    return n.replace(",", "") if re.match(r"\d{1,3}(?:,\d{3})+(?!\d)", n) else n.replace(",", ".")
 
 
 def unit_after(text, end):
@@ -29,7 +34,7 @@ def unit_after(text, end):
 def numbers(text):
     """[(value, start, end, unit)] for every number that makes a claim."""
     skip = [m.span() for m in SKIP.finditer(text)]
-    return [(m.group(0).replace(",", "."), m.start(), m.end(), unit_after(text, m.end()))
+    return [(canon(m.group(0)), m.start(), m.end(), unit_after(text, m.end()))
             for m in NUM.finditer(text) if not any(a <= m.start() < b for a, b in skip)]
 
 
@@ -77,8 +82,17 @@ def build(source, terms=None):
 
 
 def put_number(text, old, new):
-    """Replace a number where it stands alone: correcting 9 leaves 19, 9.5 and 9% as they are."""
-    return re.sub(r"(?<![\d.,])" + re.escape(old).replace(r"\.", "[.,]") + r"(?![\d%]|[.,]\d)", lambda m: new, text)
+    """Replace a number where it stands alone: correcting 9 leaves 19, 9.5, 9%, links and hashtags as they are."""
+    whole, _, rest = old.partition(".")
+    whole = re.sub(r"(?<=\d)(?=(?:\d{3})+(?!\d))", ",?", whole)
+    skip = [m.span() for m in SKIP.finditer(text)]
+    return re.sub(r"(?<![\d.,])" + whole + ("[.,]" + rest if rest else "") + r"(?![\d%]|[.,]\d)",
+                  lambda m: m.group(0) if any(a <= m.start() < b for a, b in skip) else new, text)
+
+
+def spelled(c):
+    """The value of a number claim the way the article writes it, 1,200 and not 1200."""
+    return next((c["sentence"][a:b] for n, a, b, _ in numbers(c["sentence"]) if n == c["value"]), c["value"])
 
 
 def lookup(claims, value):
@@ -102,9 +116,10 @@ def used(post, claims):
         c, state = lookup(claims, n)
         if c:
             out.setdefault((c["id"], n), {"id": c["id"], "value": n, "state": state})
-    low = norm(post["text"])
+    alt = post.get("alt") or ""
+    low, said = norm(post["text"] + "\n" + alt), quotes(post["text"]) + quotes(alt)
     for c in claims:
-        if c["kind"] == "quote" and ((c["speaker"] or "\0").lower() in low or any(norm(q) in norm(c["value"]) for q, *_ in quotes(post["text"]))):
+        if c["kind"] == "quote" and ((c["speaker"] or "\0").lower() in low or any(norm(q) in norm(c["value"]) for q, *_ in said)):
             out[(c["id"], "")] = {"id": c["id"], "value": c["speaker"] or "quote", "state": c["status"]}
     return list(out.values())
 
@@ -123,7 +138,9 @@ def correct(ledger, cid, new, by, why):
     """A new ledger with the claim corrected everywhere the article and key points state it."""
     L = copy.deepcopy(ledger)
     c = next(c for c in L["claims"] if c["id"] == cid)
-    new = new.strip().replace(",", ".")
+    shown, new = new.strip(), canon(new.strip())
+    if shown.replace(",", ".") == new:  # a decimal comma becomes a point; 1,200 stays as typed
+        shown = new
     if c["kind"] != "number" or c["status"] != "current":
         raise ValueError("only a current number can be corrected")
     if not re.fullmatch(r"\d{1,9}(\.\d{1,4})?%?", new):
@@ -135,13 +152,13 @@ def correct(ledger, cid, new, by, why):
     old, src = c["value"], L["source"]
     for w in c["where"]:
         if w == "title":
-            src["title"] = put_number(src["title"], old, new)
+            src["title"] = put_number(src["title"], old, shown)
         else:
-            src["paragraphs"][w] = put_number(src["paragraphs"][w], old, new)
+            src["paragraphs"][w] = put_number(src["paragraphs"][w], old, shown)
     for k in L["key_points"]:
-        k["text"] = put_number(k["text"], old, new)
-        k["anchors"] = [put_number(a, old, new) for a in k["anchors"]]
-    c["sentence"] = put_number(c["sentence"], old, new)
+        k["text"] = put_number(k["text"], old, shown)
+        k["anchors"] = [put_number(a, old, shown) for a in k["anchors"]]
+    c["sentence"] = put_number(c["sentence"], old, shown)
     c["was"] = [w for w in c["was"] if w != new] + [old]
     c["value"] = new
     L["changes"].append({"claim": cid, "from": old, "to": new, "by": by, "why": why})

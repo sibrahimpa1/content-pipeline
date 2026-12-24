@@ -14,6 +14,15 @@ var S = {
   sim: { evidence: copy(D.evidence), sent: copy(D.sent), results: copy(D.results), proposals: copy(D.proposals) },
 };
 
+var KEEP = "cadence-" + D.build; // this tab keeps its week through a reload; "Start over" clears it
+function keep(on) { try { if (on) window.sessionStorage.setItem(KEEP, JSON.stringify({ st: st.state(), sim: S.sim, now: st.nowAt, as: S.as, day: S.day })); else window.sessionStorage.removeItem(KEEP); } catch (e) { /* storage is off: the page still works */ } }
+(function () {
+  try {
+    var k = JSON.parse(window.sessionStorage.getItem(KEEP));
+    if (k) { st.load(k.st); S.sim = k.sim; st.nowAt = k.now; S.as = k.as; S.day = k.day; }
+  } catch (e) { keep(false); }
+})();
+
 // ---------- templates: everything is escaped unless it came from H ----------
 function Html(s) { this.s = s; }
 Html.prototype.toString = function () { return this.s; };

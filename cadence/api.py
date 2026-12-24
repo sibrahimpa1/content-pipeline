@@ -60,6 +60,7 @@ if FastAPI:
     class Edit(BaseModel):
         text: Optional[str] = Field(None, min_length=1, max_length=5000)
         alt: Optional[str] = Field(None, max_length=1000)
+        version: Optional[StrictInt] = None  # the version it was written on; refused when there is a newer one
 
     class Note(BaseModel):
         note: str = Field(min_length=1, max_length=1000)
@@ -78,6 +79,9 @@ if FastAPI:
         text: str = Field(min_length=1, max_length=5000)
         image: Optional[str] = Field(None, max_length=200, pattern=r"^[\w.-]+$")
         alt: Optional[str] = Field(None, max_length=1000)
+
+    class Seen(BaseModel):
+        version: Optional[StrictInt] = None  # the version the reviewer read
 
     class Version(BaseModel):
         version: StrictInt
@@ -296,7 +300,7 @@ def make_app(svc, tokens=None, dev=False, worker=None):
 
     @app.put("/api/posts/{pid}")
     def edit(pid: str, body: Edit, user: str = Depends(caller)):
-        return svc.act(user, "edit", pid, text=body.text, alt=body.alt)
+        return svc.act(user, "edit", pid, text=body.text, alt=body.alt, version=body.version)
 
     @app.post("/api/posts/{pid}/schedule")
     def schedule(pid: str, body: Slot, user: str = Depends(caller)):
@@ -311,8 +315,8 @@ def make_app(svc, tokens=None, dev=False, worker=None):
         return svc.act(user, "submit", pid)
 
     @app.post("/api/posts/{pid}/approve")
-    def approve(pid: str, user: str = Depends(caller)):
-        return svc.act(user, "approve", pid)
+    def approve(pid: str, body: Optional[Seen] = None, user: str = Depends(caller)):
+        return svc.act(user, "approve", pid, version=body.version if body else None)
 
     @app.post("/api/week/queue", status_code=202)
     def queue(user: str = Depends(caller)):
@@ -331,7 +335,7 @@ def make_app(svc, tokens=None, dev=False, worker=None):
     @app.get("/api/audit.csv")
     def audit_csv(user: str = Depends(admin)):
         rows = [["seq", "at", "actor", "role", "action", "target", "detail", "hash"]]
-        rows += [[e[k] for k in rows[0]] for e in svc.audit.entries(limit=5000)]
+        rows += [[e[k] for k in rows[0]] for e in svc.audit.entries(limit=-1)]
         return Response(exports.csv(rows), media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="cadence-audit.csv"'})
 
     @app.get("/api/results")

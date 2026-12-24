@@ -20,10 +20,10 @@ roles and a hash-chained audit log.
 """
 from __future__ import annotations
 
-import calendar
 import contextlib
+import datetime
 import logging
-import time
+from zoneinfo import ZoneInfo
 
 from . import brand, model
 from .data import WEEK
@@ -49,7 +49,7 @@ ENV = {"LinkedIn": ["LINKEDIN_ORG_ID", "BUFFER_ACCESS_TOKEN"], "Instagram": ["IN
        "X": ["X_API_KEY"], "Slack": ["SLACK_WEBHOOK_URL"], "Email": ["SMTP_URL"], "Claude": ["ANTHROPIC_API_KEY"]}
 CHANNEL = {"linkedin": "LinkedIn", "instagram": "Instagram", "x": "X"}
 BASE_RATE = {"linkedin": 0.045, "instagram": 0.06, "x": 0.02}  # engagement rate at a channel's best hour, 26-week average
-T0 = calendar.timegm((2026, 11, 30, 0, 0, 0))                   # Monday of the campaign week, local time
+TZ, MONDAY = ZoneInfo(WEEK["tz"]), datetime.datetime.fromisoformat(WEEK["start"])  # slots are hours in the campaign's time zone
 
 
 class ChannelError(Exception):
@@ -59,12 +59,15 @@ class ChannelError(Exception):
 
 
 def slot_ts(day, hour):
-    return T0 + day * 86400 + hour * 3600
+    return int((MONDAY + datetime.timedelta(days=day, hours=hour)).replace(tzinfo=TZ).timestamp())
+
+
+T0 = slot_ts(0, 0)
 
 
 def fmt(ts):
-    t = time.gmtime(ts)
-    return f"{time.strftime('%a', t)} {t.tm_mday} {time.strftime('%b', t)} {t.tm_hour:02d}:{t.tm_min:02d}"
+    t = datetime.datetime.fromtimestamp(ts, TZ)
+    return f"{t:%a} {t.day} {t:%b} {t:%H:%M}"
 
 
 class Service:
@@ -104,7 +107,7 @@ class Service:
     # ---------------------------------------------------------------- state
     def slot_now(self):
         """The current time as a (day, hour) of the campaign week; hours are fractional."""
-        s = self.now() - T0
+        s = (datetime.datetime.fromtimestamp(self.now(), TZ).replace(tzinfo=None) - MONDAY).total_seconds()
         return int(s // 86400), (s % 86400) / 3600
 
     def _sync(self):
@@ -151,6 +154,8 @@ class Service:
             with self.change() as st:
                 out = getattr(st, action)(user, *args, **kw) if bare else getattr(st, action)(args[0], user, *args[1:], **kw)
                 self.audit.record(user, verb, f"post:{out['id']}" if action == "create" else target, self._what(action, args, kw), role)
+                if self.s.setting("week_queued"):  # from then on a post that gets a slot, or moves, goes out without another press
+                    self._queue("system", revive=False)  # but not one whose sending somebody dropped
                 if action in ("correct_claim", "withdraw_claim") and (out["pulled"] or out["live"]):
                     ch = st.ledger["changes"]
                     self.notify(f"{args[0]} changed: {', '.join(out['pulled']) or 'nothing'} went back to the writer, {', '.join(out['live']) or 'nothing'} is already live.", f"notify:claim:{args[0]}:{len(ch)}")
@@ -231,8 +236,7 @@ class Service:
                 st.posts[i]["slot"], st.posts[i]["status"] = None, "approved"
             st.resume(user, pause_id)
             self.audit.record(user, "sending.resumed", f"pause:{pause_id}", {"moved": moved}, USERS[user]["role"])
-            if self.roles.can(user, "week.queue"):
-                self.queue_week(user)
+            self._queue("system", revive=False)
         return {"moved": moved}
 
     def notify(self, text, key, via="Slack", to=None):
@@ -245,6 +249,10 @@ class Service:
     def queue_week(self, user):
         """Queue a publish job for every scheduled post, held until its slot. Safe to press twice."""
         self._require(user, "week.queue")
+        self.s.set_setting("week_queued", True)
+        return self._queue(user)
+
+    def _queue(self, user, revive=True):
         out = {"queued": [], "already": []}
         with self.change():
             for p in sorted(self.studio.posts.values(), key=lambda p: p["id"]):
@@ -252,10 +260,10 @@ class Service:
                     continue
                 d, h = p["slot"]
                 r = self.jobs.enqueue("post.publish", {"post": p["id"], "version": p["version"], "slot": [d, h]},
-                                      key=f"publish:{p['id']}-v{p['version']}@{d}-{h}", delay=max(0.0, slot_ts(d, h) - self.now()))
+                                      key=f"publish:{p['id']}-v{p['version']}@{d}-{h}", delay=max(0.0, slot_ts(d, h) - self.now()), revive=revive)
                 out["already" if r["duplicate"] else "queued"].append(p["id"])
             if out["queued"]:
-                self.audit.record(user, "week.queued", "campaign:first-week", {"posts": out["queued"]}, USERS[user]["role"])
+                self.audit.record(user, "week.queued", "campaign:first-week", {"posts": out["queued"]}, USERS.get(user, {}).get("role"))
         return out
 
     def _why_not(self, p, slot):
@@ -296,8 +304,12 @@ class Service:
             key = p["sending"] = f"{p['id']}-v{p['version']}"
             channel, parts = p["channel"], st.view(p["id"]).get("thread") or [p["text"]]
         api = self.adapters[CHANNEL[channel]]
+        asked = found = False
         try:
-            if unsure and api.call("lookup", idempotency_key=key).get("found"):
+            if unsure:
+                asked = True
+                found, asked = api.call("lookup", idempotency_key=key).get("found"), False
+            if found:
                 pass  # it arrived the first time
             elif stop:
                 with self.change() as st:
@@ -305,9 +317,10 @@ class Service:
                 return {"paused": stop["id"]}
             else:
                 api.call("publish", post=pl["post"], idempotency_key=key, parts=len(parts))
-        except ChannelError as e:  # the channel answered: nothing was posted
+        except ChannelError as e:
             with self.change() as st:
-                st.posts[pl["post"]].pop("sending", None)
+                if not asked and e.status < 500:  # refused: nothing was posted. Otherwise it may be there, so the next run asks first
+                    st.posts[pl["post"]].pop("sending", None)
                 st.outbox.append({"idempotency_key": key, "post": pl["post"], "status": f"error {e.status}", "attempt": job["attempts"], "at": self.now()})
             if e.status in (401, 403):
                 raise Permanent(f"{CHANNEL[channel]} {e}")
@@ -316,6 +329,7 @@ class Service:
             p = st.posts[pl["post"]]
             p.pop("sending", None)
             p["status"] = "published"
+            st.went_live(p["id"])
             st.outbox.append({"idempotency_key": key, "post": p["id"], "status": "sent", "attempt": job["attempts"], "at": self.now(), "channel": channel, "parts": parts})
             st._log("publisher", "published", post=p["id"], attempts=job["attempts"])
             self.audit.record("publisher", "post.published", f"post:{p['id']}", {"key": key, "attempt": job["attempts"]})
@@ -436,9 +450,10 @@ class Service:
 
     def _pull_back(self, pl):
         pulled, live = [], []
+        uses = lambda p: bool(brand.find(pl["word"], p["text"]) or brand.find(pl["word"], p.get("alt") or ""))  # noqa: E731
         for p in sorted(self.studio.posts.values(), key=lambda p: p["id"]):
-            hit = any(i["severity"] == "block" for i in brand.check(p, self.studio.kit()))
-            if p["status"] == "published" and pl["word"] in p["text"].lower():
+            hit = uses(p)
+            if p["status"] == "published" and hit:
                 live.append(p["id"])
             if p["status"] in ("in_review", "approved", "scheduled") and hit and not p.get("sending"):
                 was = p["status"]
@@ -470,8 +485,8 @@ class Service:
         rep = {"week": pl["week"], "published": len(sent), "reach": reach, "vs_forecast": avg, "best": best and best["post"],
                "held": held, "key_points": kp, "unpublished": [p["id"] for p in posts.values() if p["status"] not in ("published",)], "at": self.now()}
         self.s.put("report", pl["week"], rep, status="sent")
-        text = (f"First-week campaign, {pl['week']}: {len(sent)} posts out, {reach:,} impressions, {avg}x the forecast engagement; "
-                f"best: {rep['best']}. Held before send: {', '.join(held) or 'none'}.")
+        text = (f"First-week campaign, {pl['week']}: {len(sent)} posts out, {reach:,} impressions, "
+                + (f"{avg}x the forecast engagement; best: {rep['best']}. " if rows else "no results yet. ") + f"Held before send: {', '.join(held) or 'none'}.")
         for via, to in (("Slack", self.s.setting("report_channel")), ("Email", self.s.setting("report_email"))):
             self.notify(text, f"notify:report:{pl['week']}:{via}", via, to)  # one job each: a failed email doesn't repeat the Slack message
         return {"sent_to": ["Slack", "Email"]}

@@ -21,11 +21,12 @@ function rail() {
     return H`<a href="#${x[0]}" ${on ? new Html('aria-current="page"') : ""}><span class="ico">${icon(x[0])}</span><span>${x[1]}</span>${c[x[0]] ? H`<em class="count" aria-label="${c[x[0]] + " waiting"}">${c[x[0]]}</em>` : ""}</a>`; })}</nav><div class="side-foot">${demo("")}${me("")}</div></aside>`;
 }
 function render() {
-  var keep = $$(".tray,.wk .body,.lanes,.scroll").map(function (e) { return [e.className.split(" ").pop(), e.scrollTop, e.scrollLeft]; }), y = window.scrollY, same = render.at === S.route + "/" + S.arg;
+  var tops = $$(".tray,.wk .body,.lanes,.scroll").map(function (e) { return [e.className.split(" ").pop(), e.scrollTop, e.scrollLeft]; }), y = window.scrollY, same = render.at === S.route + "/" + S.arg;
   var f = document.activeElement, key = f && f.dataset ? ["act", "ev", "a", "day", "ch", "opt", "ck", "move", "place", "tab", "ver", "audch", "only"].filter(function (k) { return f.dataset[k] !== undefined; })[0] : null, sel = key ? "[data-" + key + '="' + f.dataset[key] + '"]' : null;
   $("#app").innerHTML = H`${rail()}<main id="main-content" tabindex="-1">${VIEW[S.route]()}</main>`.s;
+  keep(true);
   document.title = (S.route === "post" && st.ids().indexOf(S.arg) >= 0 ? title(S.arg) : NAV.filter(function (x) { return x[0] === S.route; }).map(function (x) { return x[1]; })[0] || "Cadence") + " · Cadence";
-  if (same) { keep.forEach(function (k) { var e = $("." + k[0]); if (e) { e.scrollTop = k[1]; e.scrollLeft = k[2]; } }); if (window.scrollY !== y) window.scrollTo(0, y); }
+  if (same) { tops.forEach(function (k) { var e = $("." + k[0]); if (e) { e.scrollTop = k[1]; e.scrollLeft = k[2]; } }); if (window.scrollY !== y) window.scrollTo(0, y); }
   if (S.route === "board" && S.find) filterBoard();
   var tab = $(".subs [aria-current]"); if (tab) tab.parentNode.scrollLeft = tab.offsetLeft - 60;
   render.at = S.route + "/" + S.arg;
@@ -45,7 +46,7 @@ function toCalendar() { if (S.route !== "calendar") { S.keep = true; location.ha
 // ---------- clicks ----------
 var ACT = {
   undo: undo, closepop: closePop, who: function (b) { whoPop(b); }, demo: function (b) { demoPop(b); }, pause: function (b) { pausePop(b); }, new: function (b) { newPop(b); },
-  next: function () { var e = nextEvent(); closePop(); if (e) advance(e.at); }, day: function () { closePop(); advance(st.nowAt + 24); }, reset: function () { location.reload(); },
+  next: function () { var e = nextEvent(); closePop(); if (e) advance(e.at); }, day: function () { closePop(); advance(st.nowAt + 24); }, reset: function () { keep.off = true; keep(false); location.reload(); },
   plan: function () { openPlan("plan", { rearrange: false, in_review: false }); if (S.plan) toCalendar(); }, closeplan: function () { S.plan = null; render(); }, applyplan: applyPlan,
   resume: function (b) {
     var p = st.pauses.filter(function (x) { return x.id === b.dataset.id; })[0];
@@ -176,6 +177,6 @@ window.addEventListener("hashchange", function () {
 });
 var wide = narrow();
 window.addEventListener("resize", function () { closePop.back = null; closePop(); if (narrow() !== wide) { wide = narrow(); render(); } });
-window.addEventListener("beforeunload", commit);
+window.addEventListener("beforeunload", function () { commit(); if (!keep.off) keep(true); });
 document.addEventListener("pointermove", audienceTip);
 parse(); render();

@@ -102,6 +102,11 @@ class Studio:
         if p.get("sending"):
             raise Denied(f"{p['id']} is being sent right now")
 
+    def _seen(self, p, version):
+        """Two people, or two tabs: a decision made on an older version doesn't count for the current one."""
+        if version is not None and version != p["version"]:
+            raise Denied(f"{p['id']} changed since you opened it; it is now version {p['version']}")
+
     def role(self, user):
         if user not in USERS:
             raise Denied(f"{user} has no role in the studio")
@@ -136,12 +141,13 @@ class Studio:
         self._log(user, "created", post=pid)
         return self.view(pid)
 
-    def edit(self, pid, user, text=None, alt=None, note=""):
+    def edit(self, pid, user, text=None, alt=None, note="", version=None):
         p = self.posts[pid]
         if self.role(user) != "writer":
             raise Denied("only the writer edits posts; reviewers request changes")
         if p["status"] not in ("draft", "changes_requested"):
             raise Denied(f"{pid} is {name(p['status'])}; move it back to draft to edit")
+        self._seen(p, version)
         if text is not None:
             p["text"] = text
         if alt is not None:
@@ -204,13 +210,14 @@ class Studio:
         self._log(user, "submitted", post=pid, needs=v["requires"])
         return self.view(pid)
 
-    def approve(self, pid, user):
+    def approve(self, pid, user, version=None):
         p = self.posts[pid]
         r = self.role(user)
         if p["status"] != "in_review":
             raise Denied(f"{pid} is {name(p['status'])}, not in review")
         if user == p["author"]:
             raise Denied("nobody approves their own post")
+        self._seen(p, version)
         need = brand.requires(p, self.kit())
         if r not in need:
             raise Denied(f"this post needs {' and '.join(need)} approval; {USERS[user]['name']} is {r}")
@@ -302,16 +309,46 @@ class Studio:
         pulled, live = [], []
         for pid in sorted(self.posts):
             p = self.posts[pid]
-            if not any(u["id"] == cid and u["state"] != "current" for u in claims.used(p, self.ledger["claims"])):
-                continue
-            if p["status"] == "published":
-                self.fixes.append({"id": f"F{len(self.fixes) + 1}", "post": pid, "claim": cid, "was": old, "now": now, "status": "open", "how": None, "by": None})
-                live.append(pid)
-            elif p["status"] in ("in_review", "approved", "scheduled") and not p.get("sending"):
+            said = [u for u in claims.used(p, self.ledger["claims"]) if u["id"] == cid]
+            stale = [u for u in said if u["state"] != "current"]
+            if p["status"] == "published" and said:
+                if self._live_fix(pid, cid, stale[0]["value"] if stale and self._claim(cid)["kind"] == "number" else old if stale else now, now):
+                    live.append(pid)
+            elif stale and p["status"] in ("in_review", "approved", "scheduled") and not p.get("sending"):
                 p["comments"].append({"by": "claims", "text": text})
                 self._send_back(p)
                 pulled.append(pid)
         return {"pulled": pulled, "live": live}
+
+    def _claim(self, cid):
+        return next(c for c in self.ledger["claims"] if c["id"] == cid)
+
+    def _live_fix(self, pid, cid, says, now):
+        """Keep at most one open fix per published post and claim, naming what the post says and should say."""
+        mine = [f for f in self.fixes if f["post"] == pid]
+        if any(f["how"] == "taken down" for f in mine):
+            return False
+        mine = [f for f in mine if f["claim"] == cid]
+        done = [f for f in mine if f["how"] in ("edited", "correction posted")]
+        if done:  # someone changed the live post since: it says what they were told to write
+            says = done[-1]["now"]
+        opened = next((f for f in mine if f["status"] == "open"), None)
+        if says == now:
+            if opened:
+                opened.update(status="done", how="no longer needed")
+            return False
+        if opened:
+            opened["now"] = now
+        else:
+            self.fixes.append({"id": f"F{len(self.fixes) + 1}", "post": pid, "claim": cid, "was": says, "now": now, "status": "open", "how": None, "by": None})
+        return True
+
+    def went_live(self, pid):
+        """A claim can change while the post is on its way out; then it is live with the old value."""
+        for u in claims.used(self.posts[pid], self.ledger["claims"]):
+            if u["state"] != "current":
+                c = self._claim(u["id"])
+                self._live_fix(pid, c["id"], u["value"] if c["kind"] == "number" else c["value"], c["value"] if c["status"] == "current" else None)
 
     HOW = ("edited", "correction posted", "taken down")
 
@@ -542,10 +579,17 @@ class Studio:
                 raise Denied(f"{u['id']} changed since; undo it by hand")
             if u["to"] is not None and now is not None and u["to"] <= now and u["to"] != u["from"]:
                 raise Denied(f"the old slot of {u['id']} has passed")
+        before = self.state()
+        for u in undo:
+            self.posts[u["id"]]["slot"] = self.posts[u["id"]]["hold"] = None
         for u in undo:
             p = self.posts[u["id"]]
             slot = None if u["to"] is None else planner.sl(u["to"])
-            if u["status"] == "in_review":
+            bad = [] if slot is None or u["to"] == u["from"] else self._breaks(u["id"], u["to"], {"max_per_day": 99, "min_gap_hours": 1})
+            if bad:
+                self.load(before)
+                raise Denied(f"the old slot of {u['id']} is no longer free: {bad[0]}")
+            if p["status"] == "in_review":  # it may have been approved since the plan
                 p["hold"] = slot
             else:
                 p["slot"], p["status"] = slot, "scheduled" if slot else "approved"
@@ -570,7 +614,8 @@ class Studio:
         channels = [c for c in BRAND["channels"] if c in channels]
         if not channels or not why.strip():
             raise Denied("pick channels and say why")
-        if any(self.paused(c) for c in channels):
+        channels = [c for c in channels if not self.paused(c)]  # stopping everything must work when one is stopped already
+        if not channels:
             raise Denied("already paused")
         a = self._clock()
         p = {"id": f"H{len(self.pauses) + 1}", "channels": channels, "why": why.strip(), "by": user, "since": a, "ended": False}

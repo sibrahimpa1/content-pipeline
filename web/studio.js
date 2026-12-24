@@ -29,6 +29,7 @@
   P.post = function (pid) { return this.posts[pid] || deny("no post " + pid); };
   P._log = function (who, what, kw) { this.log.push(Object.assign({ seq: (this.log.length ? this.log[this.log.length - 1].seq : 0) + 1, at: this._clock(), who: who, what: what }, kw || {})); if (this.log.length > 1000) this.log.shift(); };
   P._sending = function (p) { if (p.sending) deny(p.id + " is being sent right now"); };
+  P._seen = function (p, version) { if (version !== undefined && version !== null && version !== p.version) deny(p.id + " changed since you opened it; it is now version " + p.version); };
   P.role = function (u) { return this.users[u] ? this.users[u].role : deny(u + " has no role in the studio"); };
   P.covers = function (p) { var low = p.text.toLowerCase(); return this.ledger.key_points.filter(function (k) { return k.anchors.some(function (a) { return low.indexOf(a.toLowerCase()) >= 0; }); }).map(function (k) { return k.id; }); };
   P.view = function (pid) { return this.look(this.post(pid)); };
@@ -52,10 +53,11 @@
     this._log(user, "created", { post: pid });
     return this.view(pid);
   };
-  P.edit = function (pid, user, text, alt, note) {
+  P.edit = function (pid, user, text, alt, note, version) {
     var p = this.post(pid);
     if (this.role(user) !== "writer") deny("only the writer edits posts; reviewers request changes");
     if (p.status !== "draft" && p.status !== "changes_requested") deny(pid + " is " + name(p.status) + "; move it back to draft to edit");
+    this._seen(p, version);
     if (text !== null && text !== undefined) p.text = text;
     if (alt !== null && alt !== undefined) p.alt = alt;
     p.version++; p.approvals = {};
@@ -95,10 +97,11 @@
     this._log(user, "submitted", { post: pid, needs: v.requires });
     return this.view(pid);
   };
-  P.approve = function (pid, user) {
+  P.approve = function (pid, user, version) {
     var p = this.post(pid), r = this.role(user), v = this.view(pid);
     if (p.status !== "in_review") deny(pid + " is " + name(p.status) + ", not in review");
     if (user === p.author) deny("nobody approves their own post");
+    this._seen(p, version);
     if (v.requires.indexOf(r) < 0) deny("this post needs " + v.requires.join(" and ") + " approval; " + this.users[user].name + " is " + r);
     if (v.blocked) deny("the post has blocking issues");
     p.approvals[r] = { by: user, version: p.version };
@@ -163,12 +166,22 @@
   P._spread = function (cid, old, now, text) {
     var s = this, pulled = [], live = [];
     this.ids().forEach(function (pid) {
-      var p = s.posts[pid];
-      if (!Brand.used(p, s.ledger.claims).some(function (u) { return u.id === cid && u.state !== "current"; })) return;
-      if (p.status === "published") { s.fixes.push({ id: "F" + (s.fixes.length + 1), post: pid, claim: cid, was: old, now: now, status: "open", how: null, by: null }); live.push(pid); }
-      else if (["in_review", "approved", "scheduled"].indexOf(p.status) >= 0 && !p.sending) { p.comments.push({ by: "claims", text: text }); s._sendBack(p); pulled.push(pid); }
+      var p = s.posts[pid], said = Brand.used(p, s.ledger.claims).filter(function (u) { return u.id === cid; }), stale = said.filter(function (u) { return u.state !== "current"; });
+      if (p.status === "published" && said.length) { if (s._liveFix(pid, cid, stale.length ? (s.claim(cid).kind === "number" ? stale[0].value : old) : now, now)) live.push(pid); }
+      else if (stale.length && ["in_review", "approved", "scheduled"].indexOf(p.status) >= 0 && !p.sending) { p.comments.push({ by: "claims", text: text }); s._sendBack(p); pulled.push(pid); }
     });
     return { pulled: pulled, live: live };
+  };
+  P._liveFix = function (pid, cid, says, now) { // at most one open fix per published post and claim
+    var mine = this.fixes.filter(function (f) { return f.post === pid; });
+    if (mine.some(function (f) { return f.how === "taken down"; })) return false;
+    mine = mine.filter(function (f) { return f.claim === cid; });
+    var done = mine.filter(function (f) { return f.how === "edited" || f.how === "correction posted"; }), open = mine.filter(function (f) { return f.status === "open"; })[0];
+    if (done.length) says = done[done.length - 1].now; // someone changed the live post since
+    if (says === now) { if (open) { open.status = "done"; open.how = "no longer needed"; } return false; }
+    if (open) open.now = now;
+    else this.fixes.push({ id: "F" + (this.fixes.length + 1), post: pid, claim: cid, was: says, now: now, status: "open", how: null, by: null });
+    return true;
   };
   P.closeFix = function (fid, user, how) {
     var f = this.fixes.filter(function (x) { return x.id === fid; })[0] || deny("no fix " + fid);
@@ -314,7 +327,8 @@
     this.role(user);
     channels = Object.keys(this.d.brand.channels).filter(function (c) { return channels.indexOf(c) >= 0; });
     if (!channels.length || !why.trim()) deny("pick channels and say why");
-    if (channels.some(function (c) { return s.paused(c); })) deny("already paused");
+    channels = channels.filter(function (c) { return !s.paused(c); });
+    if (!channels.length) deny("already paused");
     var p = { id: "H" + (this.pauses.length + 1), channels: channels, why: why.trim(), by: user, since: this._clock(), ended: false };
     this.pauses.push(p);
     this._log(user, "paused", { channels: channels, why: why.trim() });
