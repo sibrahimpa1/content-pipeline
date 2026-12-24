@@ -4,12 +4,13 @@ Cadence turns one article into a week of posts for LinkedIn, Instagram and X. Cl
 
 **[Open the live demo](https://sibrahimpa1.github.io/content-pipeline/)**
 
-![A campaign week on Tuesday afternoon: sent posts with results, scheduled posts, and the tray of posts without a slot](docs/screenshots/calendar.png)
+![The campaign board: audience by hour, results so far, and every post as its channel will show it](docs/screenshots/board.png)
 
-The demo is a made-up campaign, stopped on a Tuesday. Switch between the writer, brand lead, legal and admin at the bottom left. "Demo data" skips time forward, so you can watch posts go out and results come in.
+The demo is a made-up campaign, stopped on a Tuesday. Switch between the writer, brand lead, legal and admin at the bottom left. "Demo time" skips forward, so you can watch posts go out and results come in.
 
 ## What it does
 
+- **Board.** Every post from draft to sent, previewed the way its channel shows it, above a chart of each channel's audience and the next thing that needs you.
 - **Calendar.** Drag posts onto the week, or place them with the keyboard. While a post moves, every hour shows its forecast or why it's blocked. Select several posts to shift them together. Every change can be undone.
 - **Planner.** Places approved posts, holds slots for posts still in review and rearranges the week if you let it. You see each move with its reason, and apply all of them or only some.
 - **Claims.** Every number and quote in a post is traced to its sentence in the article. Correct a number once, and each post that states the old one goes back to the writer, while published ones are listed for a fix. Quotes must be word for word, on the channels the person agreed to. Embargoes block early slots.
@@ -19,6 +20,7 @@ The demo is a made-up campaign, stopped on a Tuesday. Switch between the writer,
 
 | | |
 |---|---|
+| ![A campaign week with sent, scheduled and unplaced posts](docs/screenshots/calendar.png) | ![A review with the post, its checks and its approvals](docs/screenshots/review.png) |
 | ![Planner preview with a reason for each move](docs/screenshots/plan.png) | ![Editor with problems marked in the text](docs/screenshots/editor.png) |
 | ![A claim, the posts that use it and its place in the article](docs/screenshots/claims.png) | ![Results against forecast and good hours per channel](docs/screenshots/results.png) |
 
@@ -68,4 +70,4 @@ Requests need `Authorization: Bearer <token>`. The routes are listed at the top 
 - It handles one campaign week for one team, on SQLite.
 - The audit chain shows edits and gaps, but not entries cut from its end. Keep a copy elsewhere if that matters.
 
-MIT, see [LICENSE](LICENSE). All data is synthetic.
+MIT, see [LICENSE](LICENSE). The page uses the Figtree font (OFL, [licence](web/fonts/figtree-LICENSE.txt)) and Lucide icons (ISC). All data is synthetic.

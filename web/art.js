@@ -1,0 +1,17 @@
+// Drawings that stand in for the campaign's photos. The campaign is made up, so its pictures are too.
+var ART = (function () {
+  var van = function (x, y, k) { return '<g transform="translate(' + x + " " + y + ") scale(" + k + ')"><path d="M0 14a12 12 0 0112-12h86a10 10 0 0110 10v52H0z" fill="#fff"/><path d="M108 22h22c5 0 9 2 12 6l14 20c2 3 3 5 3 8v8h-51z" fill="#fff"/><path d="M114 29h15c3 0 5 1 7 4l10 15h-32z" fill="#bfe3f2"/><path d="M0 44h159v8H0z" fill="#17635c"/><circle cx="34" cy="66" r="14" fill="#26303b"/><circle cx="34" cy="66" r="6" fill="#d7dde3"/><circle cx="126" cy="66" r="14" fill="#26303b"/><circle cx="126" cy="66" r="6" fill="#d7dde3"/><rect x="14" y="16" width="30" height="16" rx="5" fill="#17635c"/></g>'; };
+  var person = function (x, y, k, coat, skin, hair) { return '<g transform="translate(' + x + " " + y + ") scale(" + k + ')"><path d="M-30 92V58a30 30 0 0160 0v34z" fill="' + coat + '"/><path d="M-9 30h18v8a9 9 0 01-18 0z" fill="' + skin + '"/><circle r="19" cy="14" fill="' + skin + '"/><path d="M-20 13a20 20 0 0140 0z" fill="' + hair + '"/><path d="M-20 13h46v3a3 3 0 01-3 3h-43z" fill="' + hair + '"/></g>'; };
+  var hill = '<path d="M0 150c60-34 120-30 180-12s110 14 140-8v70H0z" fill="#fff" opacity=".28"/>';
+  var S = {
+    "ride-along.jpg": ["#ffd9a8", "#f79a6b", '<circle cx="256" cy="46" r="24" fill="#fff" opacity=".75"/>' + hill + van(26, 98, 1.05) + person(222, 92, 1.05, "#17635c", "#f0c3a0", "#c2321f") + person(278, 104, .92, "#26303b", "#a8704a", "#f4a62a")],
+    "five-and-a-half.jpg": ["#bfe7df", "#4fa59a", hill + van(176, 112, .82) + '<g transform="rotate(-3 100 100)"><rect x="30" y="42" width="140" height="108" rx="16" fill="#fff"/><text x="100" y="104" text-anchor="middle" font-size="54" font-weight="700" letter-spacing="-3" fill="#17635c">5.5</text><text x="100" y="130" text-anchor="middle" font-size="18" font-weight="600" fill="#26303b">days</text></g>'],
+    "job-library.jpg": ["#cfe0fb", "#7f9fe0", '<path d="M0 0h320v26H0z" fill="#26303b" opacity=".16"/><path d="M0 26h16v174H0zM304 26h16v174h-16z" fill="#26303b" opacity=".16"/>' + person(92, 74, 1.4, "#17635c", "#a8704a", "#c2321f") + '<g transform="rotate(5 210 110)"><rect x="148" y="48" width="126" height="122" rx="14" fill="#26303b"/><rect x="156" y="56" width="110" height="106" rx="8" fill="#fff"/><rect x="166" y="67" width="54" height="9" rx="4" fill="#17635c"/>' + [88, 106, 124, 142].map(function (y) { return '<circle cx="171" cy="' + (y + 4) + '" r="5" fill="#f79a6b"/><rect x="183" y="' + y + '" width="70" height="8" rx="4" fill="#d5dbe6"/>'; }).join("") + "</g>"],
+    "first-friday.jpg": ["#ffe3b8", "#f0b355", '<path d="M178 26h112v174H178z" fill="#fff"/><path d="M192 40h84v160h-84z" fill="#c2321f"/><rect x="204" y="54" width="60" height="42" rx="6" fill="#ffd9a8"/><circle cx="264" cy="126" r="5" fill="#ffd9a8"/><path d="M0 186h320v14H0z" fill="#26303b" opacity=".18"/>' + person(82, 78, 1.35, "#17635c", "#f0c3a0", "#26303b") + person(150, 92, 1.2, "#5b6fd0", "#e2ab84", "#6b3f22")],
+  };
+  return function (name) {
+    var a = S[name]; if (!a) return null;
+    var id = "sky-" + name.replace(/\W/g, "");
+    return new Html('<svg viewBox="0 0 320 200" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><defs><linearGradient id="' + id + '" x2="0" y2="1"><stop stop-color="' + a[0] + '"/><stop offset="1" stop-color="' + a[1] + '"/></linearGradient></defs><path fill="url(#' + id + ')" d="M0 0h320v200H0z"/>' + a[2] + "</svg>");
+  };
+})();

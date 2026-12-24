@@ -48,19 +48,20 @@ def hours(ts):
 def with_csp(html):
     """Only the scripts built into the page may run: no injected script, no outside request."""
     hashes = " ".join("'sha256-" + base64.b64encode(hashlib.sha256(s.encode()).digest()).decode() + "'" for s in re.findall(r"<script>(.*?)</script>", html, re.S))
-    csp = f"default-src 'none'; script-src {hashes}; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+    csp = f"default-src 'none'; script-src {hashes}; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'"
     return html.replace('<meta charset="utf-8">', f'<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="{csp}">', 1)
 
 
 SCRIPTS = ("brand.js", "planner.js", "studio.js", "exports.js")   # ports of the Python rules, tested against it
-PAGE = ("ui.js", "calendar.js", "pages.js", "main.js")              # the interface, one closure
+PAGE = ("icons.js", "art.js", "ui.js", "calendar.js", "board.js", "pages.js", "main.js")   # the interface, one closure
 
 
 def build(out=ROOT / "site" / "index.html"):
     html = (WEB / "index.html").read_text()
     data = json.dumps(payload(), separators=(",", ":"), ensure_ascii=False).replace("<", "\\u003c")
+    font = base64.b64encode((WEB / "fonts" / "figtree.woff2").read_bytes()).decode()
     app = "(function () {\n\"use strict\";\n" + "\n".join((WEB / f).read_text() for f in PAGE) + "\n})();"
-    html = (html.replace("/*CSS*/", (WEB / "style.css").read_text())
+    html = (html.replace("/*CSS*/", (WEB / "style.css").read_text().replace("/*FONT*/", "data:font/woff2;base64," + font))
                 .replace("/*DATA*/", "window.CADENCE = " + data + ";")
                 .replace("/*RULES*/", "\n".join((WEB / f).read_text() for f in SCRIPTS))
                 .replace("/*APP*/", app))

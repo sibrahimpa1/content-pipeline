@@ -1,54 +1,61 @@
 // Routes, rendering and events.
-var NAV = [["calendar", "Calendar"], ["queue", "Review"], ["source", "Claims"], ["brand", "Brand"], ["results", "Results"], ["admin", "Settings"]];
-var OLD = { insights: "results", outbox: "admin/sending", evals: "admin/checks" }; // links published before
-var VIEW = { calendar: calendar, post: postPage, queue: review, source: claimsPage, brand: brandPage, results: resultsPage, admin: settings };
+var NAV = [["board", "Board"], ["calendar", "Calendar"], ["queue", "Review"], ["source", "Claims"], ["results", "Results"], ["admin", "Settings"]];
+var OLD = { insights: "results", outbox: "admin/sending", evals: "admin/checks", brand: "admin/brand" }; // links published before
+var VIEW = { board: board, calendar: calendar, post: postPage, queue: review, source: claimsPage, results: resultsPage, admin: settings };
 
 function parse() {
   var h = location.hash.replace(/^#/, ""), q = h.split("?"), as = (q[1] || "").match(/(?:^|&)as=(\w+)/);
   if (as && Object.prototype.hasOwnProperty.call(D.users, as[1])) S.as = as[1];
-  var r = q[0] || "calendar";
+  var r = q[0] || "board";
   if (Object.prototype.hasOwnProperty.call(OLD, r)) { history.replaceState(null, "", "#" + OLD[r]); r = OLD[r]; }
   var p = r.split("/");
-  S.route = Object.prototype.hasOwnProperty.call(VIEW, p[0]) ? p[0] : "calendar"; S.arg = p[1] || null;
+  S.route = Object.prototype.hasOwnProperty.call(VIEW, p[0]) ? p[0] : "board"; S.arg = p[1] || null;
 }
 function rail() {
-  var c = { queue: waiting(S.as).length, results: openProposals().length, source: st.fixes.filter(function (f) { return f.status === "open"; }).length };
-  return H`<nav class="rail" aria-label="Main"><a class="brandm" href="#calendar" aria-label="Cadence"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="12" width="5" height="17" rx="1.500"/><rect x="13.500" y="3" width="5" height="26" rx="1.500"/><rect x="24" y="16" width="5" height="13" rx="1.500"/></svg></a><div class="nis">${NAV.map(function (x) {
-    var on = S.route === x[0] || (x[0] === "calendar" && S.route === "post");
-    return H`<a class="ni" href="#${x[0]}" ${on ? new Html('aria-current="page"') : ""}>${icon(x[0])}<span>${x[1]}</span>${c[x[0]] ? H`<em aria-label="${c[x[0]] + " waiting"}">${c[x[0]]}</em>` : ""}</a>`; })}</div><div class="rb"><button type="button" class="demo" data-act="demo" aria-haspopup="dialog">Demo data</button><button type="button" class="me" data-act="who" aria-haspopup="dialog" aria-label="${"Signed in as " + D.users[S.as].name + ", " + ROLE[role()]}">${av(S.as)}</button></div></nav>`;
+  var c = { queue: waiting(S.as).length, results: openProposals().length, source: st.fixes.filter(function (f) { return f.status === "open"; }).length }, u = D.users[S.as];
+  var demo = function (k) { return H`<button type="button" class="demo ${k}" data-act="demo" aria-haspopup="dialog" aria-label="Demo clock, ${clock(st.nowAt)}"><span><small>Demo time</small><b>${clock(st.nowAt)}</b></span>${icon("forward")}</button>`; };
+  var me = function (k) { return H`<button type="button" class="me ${k}" data-act="who" aria-haspopup="dialog" aria-label="${"Signed in as " + u.name + ", " + ROLE[role()]}">${av(S.as)}<span><b>${u.name}</b><small>${ROLE[role()]}</small></span></button>`; };
+  var logo = H`<a class="logo" href="#board" aria-label="Cadence"><span class="mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11v7M12 5v13M19 9v9" stroke-width="3.6"/></svg></span><span>Cadence</span></a>`;
+  return H`<header class="mob">${logo}${demo("")}${me("")}</header><aside class="side">${logo}<nav class="nav" aria-label="Main">${NAV.map(function (x) {
+    var on = S.route === x[0] || (x[0] === "board" && S.route === "post");
+    return H`<a href="#${x[0]}" ${on ? new Html('aria-current="page"') : ""}><span class="ico">${icon(x[0])}</span><span>${x[1]}</span>${c[x[0]] ? H`<em class="count" aria-label="${c[x[0]] + " waiting"}">${c[x[0]]}</em>` : ""}</a>`; })}</nav><div class="side-foot">${demo("")}${me("")}</div></aside>`;
 }
 function render() {
-  var keep = $$("[data-scroll],.tray,.wk .body,.list,.pane").map(function (e) { return [e.className.split(" ")[0], e.scrollTop]; }), main = $("#main-content"), y = main ? main.scrollTop : 0, same = render.at === S.route + "/" + S.arg;
-  var f = document.activeElement, key = f && f.dataset ? ["act", "ev", "a", "day", "ch", "opt", "ck", "move", "place", "tab", "ver"].filter(function (k) { return f.dataset[k] !== undefined; })[0] : null, sel = key ? "[data-" + key + '="' + f.dataset[key] + '"]' : null;
+  var keep = $$(".tray,.wk .body,.lanes,.scroll").map(function (e) { return [e.className.split(" ").pop(), e.scrollTop, e.scrollLeft]; }), y = window.scrollY, same = render.at === S.route + "/" + S.arg;
+  var f = document.activeElement, key = f && f.dataset ? ["act", "ev", "a", "day", "ch", "opt", "ck", "move", "place", "tab", "ver", "audch", "only"].filter(function (k) { return f.dataset[k] !== undefined; })[0] : null, sel = key ? "[data-" + key + '="' + f.dataset[key] + '"]' : null;
   $("#app").innerHTML = H`${rail()}<main id="main-content" tabindex="-1">${VIEW[S.route]()}</main>`.s;
   document.title = (S.route === "post" && st.ids().indexOf(S.arg) >= 0 ? title(S.arg) : NAV.filter(function (x) { return x[0] === S.route; }).map(function (x) { return x[1]; })[0] || "Cadence") + " · Cadence";
-  if (same) { $("#main-content").scrollTop = y; keep.forEach(function (k) { var e = $("." + k[0]); if (e) e.scrollTop = k[1]; }); }
+  if (same) { keep.forEach(function (k) { var e = $("." + k[0]); if (e) { e.scrollTop = k[1]; e.scrollLeft = k[2]; } }); if (window.scrollY !== y) window.scrollTo(0, y); }
+  if (S.route === "board" && S.find) filterBoard();
+  var tab = $(".subs [aria-current]"); if (tab) tab.parentNode.scrollLeft = tab.offsetLeft - 60;
   render.at = S.route + "/" + S.arg;
   if (sel) { var b = $(sel); if (b && !b.disabled) b.focus({ preventScroll: true }); }
 }
 function whoPop(near) {
-  openPop(H`<ul class="opts2">${Object.keys(D.users).map(function (u) { var w = waiting(u).length; return H`<li><button type="button" data-as="${u}" aria-pressed="${u === S.as ? "true" : "false"}">${av(u)}<span><b>${D.users[u].name}</b><small>${ROLE[D.users[u].role]}</small></span>${w && D.users[u].role !== "admin" ? H`<em>${w}</em>` : ""}</button></li>`; })}</ul>`, near, "Switch person");
+  openPop(H`<div class="ph"><b>Switch person</b></div><ul class="opts2">${Object.keys(D.users).map(function (u) { var w = waiting(u).length; return H`<li><button type="button" data-as="${u}" aria-pressed="${u === S.as ? "true" : "false"}">${av(u)}<span><b>${D.users[u].name}</b><small>${ROLE[D.users[u].role]}</small></span>${w && D.users[u].role !== "admin" ? H`<em class="count">${w}</em>` : ""}</button></li>`; })}</ul>`, near, "Switch person");
 }
 function demoPop(near) {
   var e = nextEvent();
-  openPop(H`<div class="ph"><b>${clock(st.nowAt)}</b></div><p class="ex">Fieldnote, its customers and every number are made up.</p><div class="pa stack"><button type="button" class="b" data-act="next" ${e ? "" : new Html("disabled")}>${e ? "Skip to " + clock(Math.max(e.at, st.nowAt)) + (e.sent ? ", results" : ", next send") : "Nothing left to send"}</button><button type="button" class="b" data-act="day">Skip a day</button><button type="button" class="b" data-act="reset">Start over</button><a class="b" href="https://github.com/sibrahimpa1/content-pipeline">Code on GitHub</a></div>`, near, "Demo");
+  openPop(H`<div class="ph"><b>${clock(st.nowAt)}</b><button type="button" class="b icon sm" data-act="closepop" aria-label="Close">${icon("close")}</button></div><p class="ex">Fieldnote, its customers and every number are made up.</p><div class="pa stack"><button type="button" class="b" data-act="next" ${e ? "" : new Html("disabled")}>${e ? "Skip to " + clock(Math.max(e.at, st.nowAt)) + (e.sent ? ", results" : ", next send") : "Nothing left to send"}</button><button type="button" class="b" data-act="day">Skip a day</button><button type="button" class="b" data-act="reset">Start over</button><a class="b" href="https://github.com/sibrahimpa1/content-pipeline">Code on GitHub</a></div>`, near, "Demo");
 }
 function toggle(list, v) { var i = list.indexOf(v); if (i < 0) list.push(v); else list.splice(i, 1); }
+
+function toCalendar() { if (S.route !== "calendar") { S.keep = true; location.hash = "#calendar"; } }
 
 // ---------- clicks ----------
 var ACT = {
   undo: undo, closepop: closePop, who: function (b) { whoPop(b); }, demo: function (b) { demoPop(b); }, pause: function (b) { pausePop(b); }, new: function (b) { newPop(b); },
   next: function () { var e = nextEvent(); closePop(); if (e) advance(e.at); }, day: function () { closePop(); advance(st.nowAt + 24); }, reset: function () { location.reload(); },
-  plan: function () { openPlan("plan", { rearrange: false, in_review: false }); }, closeplan: function () { S.plan = null; render(); }, applyplan: applyPlan,
+  plan: function () { openPlan("plan", { rearrange: false, in_review: false }); if (S.plan) toCalendar(); }, closeplan: function () { S.plan = null; render(); }, applyplan: applyPlan,
   resume: function (b) {
     var p = st.pauses.filter(function (x) { return x.id === b.dataset.id; })[0];
     if (role() === "admin") return act("Sending resumed. Posts that waited are back in Approved", function () { st.displaced(null, p.channels).forEach(function (i) { st.posts[i].slot = null; st.posts[i].status = "approved"; }); st.resume(S.as, p.id); });
-    openPlan("resume", { channels: p.channels }); if (S.plan) S.plan.pause = p.id;
+    openPlan("resume", { channels: p.channels }); if (S.plan) { S.plan.pause = p.id; toCalendar(); }
   },
   clearsel: function () { S.sel = []; render(); }, takeoff: function () { var ids = S.sel.slice(); S.sel = []; act(n(ids.length, "post") + " taken off the calendar", function () { ids.forEach(function (i) { st.unschedule(i, S.as); }); }); },
   off: function (b) { closePop(); act(title(b.dataset.id) + " taken off the calendar", function () { st.unschedule(b.dataset.id, S.as); }); },
   star: function (b) { var p = st.posts[b.dataset.id]; closePop(); act(p.priority ? "No longer priority" : "Marked as priority", function () { st.setPriority(p.id, S.as, !p.priority); }); },
-  startmove: function (b) { startMove(b.dataset.id); if (location.hash !== "#calendar") { S.keep = true; location.hash = "#calendar"; } },
+  startmove: function (b) { startMove(b.dataset.id); toCalendar(); },
   approve: function (b) { var i = b.dataset.id; act(function (v) { return title(i) + (v.status === "in_review" ? " approved, " + names(v.requires.filter(function (r) { return !v.approvals[r]; }).map(function (r) { return ROLE[r]; })) + " is next" : v.status === "scheduled" ? " approved and scheduled for " + when(slotOf(v)) : " approved"); }, function () { return st.approve(i, S.as); }); },
   submit: function (b) { commit(); var i = b.dataset.id || S.arg; act(function (v) { return "Sent to " + names(v.requires.map(function (r) { return r === "brand" ? "Sam" : "Priya"; })); }, function () { return st.submit(i, S.as); }); },
   reopen: function () { act("Taken back to draft", function () { return st.reopen(S.arg, S.as); }); },
@@ -61,7 +68,8 @@ var ACT = {
   csv: function () { save("cadence-activity.csv", "text/csv", X.csv([["When", "Who", "What", "Post", "Detail"]].concat(st.log.map(function (l) { return [l.at === null ? "" : when(l.at), first(l.who), l.what, l.post || "", logText(l)]; })))); },
 };
 var ON = {
-  as: function (b) { S.as = b.dataset.as; S.plan = null; S.move = null; S.sel = []; closePop.back = null; closePop(); render(); var m = $("[data-act=who]"); if (m) m.focus(); },
+  as: function (b) { S.as = b.dataset.as; S.plan = null; S.move = null; S.sel = []; closePop.back = null; closePop(); render(); var m = $$("[data-act=who]").filter(function (x) { return x.offsetParent; })[0]; if (m) m.focus(); },
+  audch: function (b) { S.aud = b.dataset.audch; render(); }, only: function (b) { S.only = b.dataset.only || null; render(); },
   ch: function (b) { S.off[b.dataset.ch] = !S.off[b.dataset.ch]; render(); }, day: function (b) { S.day = +b.dataset.day; render(); },
   place: function (b) { placePop(b.dataset.place, b); }, put: function (b) { putAt(b.dataset.put, +b.dataset.a); },
   tab: function (b) { commit(); S.tab = b.dataset.tab; render(); }, ver: function (b) { S.pick = +b.dataset.ver; render(); }, restore: function (b) { var v = +b.dataset.restore; S.pick = null; act("Version " + v + " restored", function () { return st.restore(S.arg, S.as, v); }); },
@@ -126,6 +134,7 @@ document.addEventListener("submit", function (e) {
 });
 document.addEventListener("input", function (e) {
   if (e.target.id === "tx" || e.target.id === "alt") live();
+  if (e.target.id === "find") { S.find = e.target.value; filterBoard(); }
   if (e.target.id === "ban") { var h = banHits(e.target.value); $("#ban-hit").textContent = h ? (h.length ? "Used in " + names(h.map(function (p) { return p.angle; })) : "Not used in any post") : ""; }
 });
 document.addEventListener("focusout", function (e) { if (e.target.id === "tx" || e.target.id === "alt") commit(); });
@@ -162,10 +171,11 @@ document.addEventListener("keydown", function (e) {
   }
 });
 window.addEventListener("hashchange", function () {
-  commit(); if (!S.keep) { S.move = null; } S.plan = null; S.keep = false; S.pick = null; closePop.back = null; closePop(); parse();
-  render(); if (S.move) stepMove(0); else if (S.route !== "calendar") window.scrollTo(0, 0);
+  commit(); if (!S.keep) { S.move = null; S.plan = null; } S.keep = false; S.pick = null; closePop.back = null; closePop(); parse();
+  render(); if (S.move) stepMove(0); else { window.scrollTo(0, 0); var d = $(".cdet"); if (d && narrow()) d.scrollIntoView(); }
 });
 var wide = narrow();
 window.addEventListener("resize", function () { closePop.back = null; closePop(); if (narrow() !== wide) { wide = narrow(); render(); } });
 window.addEventListener("beforeunload", commit);
+document.addEventListener("pointermove", audienceTip);
 parse(); render();

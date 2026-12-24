@@ -2,16 +2,15 @@
 var D = window.CADENCE, BR = window.CadenceBrand, PL = window.CadencePlanner, X = window.CadenceExports, Denied = window.CadenceStudio.Denied;
 var CH = {}, ORDER = Object.keys(D.brand.channels);
 ORDER.forEach(function (c) { CH[c] = D.brand.channels[c].name; });
-var GLYPH = { linkedin: "in", instagram: "ig", x: "X" };
 var ROLE = { writer: "Writer", brand: "Brand lead", legal: "Legal", admin: "Admin" };
-var STATUS = { draft: "Draft", in_review: "In review", changes_requested: "Changes requested", approved: "Approved", scheduled: "Scheduled", published: "Published", failed: "Failed" };
+var STATUS = { draft: "Draft", in_review: "In review", changes_requested: "Changes requested", approved: "Approved", scheduled: "Scheduled", published: "Sent", failed: "Failed" };
 
 function copy(x) { return JSON.parse(JSON.stringify(x)); }
 var st = new window.CadenceStudio.Studio(copy(Object.assign({}, D)));
 st.nowAt = D.now;
 st.outbox = copy(D.outbox);
 var S = {
-  as: "nora", route: "calendar", arg: null, sub: null, day: Math.floor(D.now / 24), sel: [], plan: null, move: null, off: {}, undo: [], tab: "checks", claim: null, pick: null,
+  as: "nora", route: "board", arg: null, sub: null, day: Math.floor(D.now / 24), sel: [], plan: null, move: null, off: {}, undo: [], tab: "checks", aud: "linkedin", pick: null,
   sim: { evidence: copy(D.evidence), sent: copy(D.sent), results: copy(D.results), proposals: copy(D.proposals) },
 };
 
@@ -43,17 +42,18 @@ function posts(f) { return st.ids().map(function (i) { return st.posts[i]; }).fi
 function views(f) { return st.ids().map(function (i) { return st.view(i); }).filter(f || Boolean); }
 
 // ---------- small parts ----------
-function glyph(c) { return H`<span class="gl ${c}" title="${CH[c]}" aria-hidden="true">${GLYPH[c]}</span>`; }
-function av(u) { return H`<span class="av u-${D.users[u] ? u : "sys"}" aria-hidden="true">${D.users[u] ? D.users[u].name.split(" ").map(function (w) { return w[0]; }).join("") : first(u)[0]}</span>`; }
-function status(p) { return H`<span class="st st-${p.status}">${STATUS[p.status]}</span>`; }
-function check(id, on, label, attr) { return H`<label class="ck"><input type="checkbox" data-ck="${id}" ${on ? new Html("checked") : ""} ${attr || ""}><span>${label}</span></label>`; }
-var ICON = {
-  calendar: "M4 6.5h16v13H4zM4 10.5h16M8.5 4v4M15.5 4v4", queue: "M5 12.5l4 4 10-10", source: "M7 5.5h10M7 9.5h10M7 13.5h6M5 3h14v18H5z", brand: "M5 19V7l7-3 7 3v12M9 19v-6h6v6",
-  results: "M4 19.5h16M7 16v-5M12 16V6M17 16v-8", admin: "M4 7h9M17 7h3M4 12h3M11 12h9M4 17h9M17 17h3M15 5v4M9 10v4M15 15v4",
-  undo: "M9 7L5 11l4 4M5 11h9a5 5 0 010 10h-2", star: "M12 4.5l2.3 4.8 5.2.7-3.8 3.6.9 5.2-4.6-2.5-4.6 2.5.9-5.2L4.500 10l5.2-.7z", pause: "M8.500 6v12M15.500 6v12", close: "M6 6l12 12M18 6L6 18", left: "M14 6l-6 6 6 6", right: "M10 6l6 6-6 6", download: "M12 4v11M7.500 11l4.500 4.500 4.500-4.500M5 20h14",
+var MARK = {
+  linkedin: '<path fill="currentColor" stroke="none" d="M4.500 9.300h3.300V19.500H4.500zM6.150 4.300a1.850 1.850 0 110 3.700 1.850 1.850 0 010-3.700zM10 9.300h3.200v1.400c.5-1 1.700-1.700 3.200-1.700 3.100 0 3.900 2 3.900 4.800v5.700H17v-5.100c0-1.400-.3-2.500-1.700-2.500S13.300 13 13.300 14.400v5.100H10z"/>',
+  instagram: '<rect x="4.500" y="4.500" width="15" height="15" rx="4.500"/><circle cx="12" cy="12" r="3.500"/><path d="M16.200 7.800v.1"/>',
+  x: '<path d="M6 5.500l12 13M18 5.500l-12 13"/>',
 };
-function icon(k) { return new Html('<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="' + ICON[k] + '"/></svg>'); }
-
+function glyph(c, size) { return H`<span class="gl ${c} ${size || ""}" title="${CH[c]}" aria-hidden="true"><svg viewBox="0 0 24 24">${new Html(MARK[c])}</svg></span>`; }
+function av(u) { return H`<span class="av u-${D.users[u] ? u : "sys"}" aria-hidden="true">${D.users[u] ? D.users[u].name.split(" ").map(function (w) { return w[0]; }).join("") : first(u)[0]}</span>`; }
+function badge(kind, text, ic) { return H`<span class="badge ${kind}">${ic ? icon(ic) : ""}${text}</span>`; }
+function chip(ic, text, count) { return H`<h2 class="chip"><span class="ico">${icon(ic)}</span>${text}${count === undefined ? "" : H` <em>${count}</em>`}</h2>`; }
+var TONE = { draft: "", in_review: "warn", changes_requested: "bad", approved: "good", scheduled: "accent", published: "good", failed: "bad" };
+function status(p) { return badge(TONE[p.status], STATUS[p.status]); }
+function check(id, on, label, attr) { return H`<label class="ck"><input type="checkbox" data-ck="${id}" ${on ? new Html("checked") : ""} ${attr || ""}><span>${label}</span></label>`; }
 // ---------- acting, with undo ----------
 function snap() { return { st: st.state(), sim: copy(S.sim) }; }
 function toast(text, undo, bad) {
