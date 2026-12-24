@@ -32,3 +32,114 @@ process.stdout.write(JSON.stringify(i.posts.map(p => [B.check(p).map(x => [x.rul
         want = [[[i["rule"], i["severity"], i["message"], i["span"]] for i in brand.check(p)], brand.fix_all(p), brand.requires(p),
                 brand.split_thread(p["text"]) if p["channel"] == "x" else None]
         assert got == want, p["text"][:60]
+
+
+# ---------------------------------------------------------------- plans, model, claims, the whole studio
+
+def node(script, data):
+    out = subprocess.run(["node", "-e", script, str(ROOT / "web")], input=json.dumps(data), capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr[-2000:]
+    return json.loads(out.stdout)
+
+
+def test_plans_agree():
+    from cadence import planner
+
+    from .test_planning import little
+    probs = [little(s) for s in range(60)]
+    js = node("""
+const P = require(process.argv[1] + '/planner.js'), probs = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+process.stdout.write(JSON.stringify(probs.map(p => [P.plan(p), P.plan(p, 5), P.shift(p, ['P-1', 'P-3'], 25, false), P.shift(p, ['P-1', 'P-3'], -3, true)])));
+""", probs)
+    for p, got in zip(probs, js):
+        assert got == [planner.plan(p), planner.plan(p, 5), planner.shift(p, ["P-1", "P-3"], 25), planner.shift(p, ["P-1", "P-3"], -3, True)]
+
+
+def test_the_model_agrees():
+    from cadence import model
+    sets = [[], [0.41], [1.1, 0.9, 1.3], [0.01, 5], [1.0] * 12]
+    js = node("""
+const P = require(process.argv[1] + '/planner.js'), s = JSON.parse(require('fs').readFileSync(0, 'utf8')), post = s.map(P.posterior);
+const peaks = s.map((_, i) => [[], 9, 1 - i / 10]);
+process.stdout.write(JSON.stringify([post.map(p => [p.n, p.mult, p.lo, p.hi]), post.map(a => post.map(b => P.chanceBetter(.9, a, .8, b))), P.advice(peaks, post)]));
+""", sets)
+    post = [model.posterior(s) for s in sets]
+    peaks = [[[], 9, 1 - i / 10] for i in range(len(sets))]
+    assert js == [[[p["n"], p["mult"], p["lo"], p["hi"]] for p in post], [[model.chance_better(.9, a, .8, b) for b in post] for a in post], model.advice(peaks, post)]
+
+
+def test_claims_and_diffs_agree():
+    from cadence import claims, versions
+    texts = ["9 days, 19 jobs, 9.5 and 9%, 0.9, then 9.", "“Our new hires are on their own by Friday” and 31% in 25 teams", "25 calls. Jobs 40", "5,5 days #40 1/2 https://a.b/40",
+             "“Our new hires are fully on their own by Friday” Rina Osei"]
+    js = node("""
+const B = require(process.argv[1] + '/brand.js'), i = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+process.stdout.write(JSON.stringify(i.texts.map(t => [B.putNumber(t, '9', '8'), B.used({text: t}, i.claims), B.embargo({text: t}, i.claims), B.diff(i.texts[0], t)])));
+""", {"texts": texts, "claims": BRAND["claims"]})
+    for t, got in zip(texts, js):
+        e = claims.embargo({"text": t}, BRAND["claims"])
+        assert got == [claims.put_number(t, "9", "8"), claims.used({"text": t}, BRAND["claims"]), {"slot": e[0], "why": e[1]} if e else None, versions.diff(texts[0], t)]
+
+
+STEPS = [
+    ("nora", "submit", "P-02"), ("nora", "fix", "P-01"), ("nora", "submit", "P-01"), ("nora", "approve", "P-01"), ("sam", "approve", "P-01"), ("priya", "approve", "P-01"),
+    ("nora", "submit", "P-04"), ("sam", "approve", "P-04"), ("sam", "hold_slot", "P-04", 1, 9), ("sam", "schedule", "P-01", 1, 10), ("priya", "schedule", "P-01", 1, 14),
+    ("sam", "schedule", "P-01", 1, 14), ("priya", "approve", "P-04"), ("nora", "submit", "P-08"), ("sam", "approve", "P-08"), ("nora", "fix", "P-05"), ("nora", "submit", "P-05"), ("sam", "approve", "P-05"),
+    ("nora", "suggest", "K4"), ("nora", "suggest", "K4"), ("nora", "submit", "P-09"),
+    ("PLAN", "sam", "plan", {}), ("PLAN", "sam", "plan", {"rearrange": True, "in_review": True, "rules": {"max_per_day": 1}}),
+    ("PLAN", "sam", "shift", {"posts": ["P-01", "P-04", "P-08"], "hours": 24}), ("PLAN", "sam", "shift", {"posts": ["P-01", "P-04", "P-08"], "hours": -20, "snap": True}),
+    ("nora", "create", "x", " Callbacks ", "31% fewer callbacks. https://fieldnote.example/blog/first-week?utm_source=x"), ("sam", "create", "x", "a", "b"),
+    ("sam", "set_priority", "P-08", True), ("sam", "pause", ["x"], "Outage"), ("priya", "pause", ["x"], "Again"),
+    ("NOW", 40.5), ("PLAN", "sam", "resume", {"start": 48}), ("nora", "resume", "H1"), ("omar", "resume", "H1"),
+    ("priya", "correct_claim", "C5", "27", "Recount"), ("priya", "correct_claim", "C5", "27%", "Recount"), ("nora", "fix", "P-10"), ("nora", "fix", "P-01", "corrected"),
+    ("nora", "restore", "P-01", 1), ("nora", "restore", "P-01", 77), ("priya", "withdraw_claim", "C6", "Left the company"), ("sam", "request_changes", "P-09", " "),
+    ("sam", "request_changes", "P-09", "Shorter"), ("nora", "reopen", "P-08"), ("nora", "close_fix", "F9", "edited"), ("sam", "unschedule", "P-05"), ("omar", "schedule", "P-05", 4, 9),
+]
+
+
+def test_the_studio_agrees_step_by_step():
+    from cadence.sitebuild import engine
+    from cadence.studio import Denied, Studio
+    camel = {"hold_slot": "holdSlot", "set_priority": "setPriority", "correct_claim": "correctClaim", "withdraw_claim": "withdrawClaim", "request_changes": "requestChanges", "close_fix": "closeFix"}
+    first = ("create", "pause", "resume")
+    s, want, clock = Studio(), [], [None]
+    data = dict(engine(s), state=s.state())
+    for st in STEPS:
+        res = None
+        if st[0] == "NOW":
+            clock[0] = st[1]
+            s.now = lambda: (int(clock[0] // 24), clock[0] % 24)
+        else:
+            try:
+                if st[0] == "PLAN":
+                    res = s.make_plan(st[1], st[2], **st[3])
+                    try:
+                        res = [res, s.apply_plan(st[1], res)]
+                    except Denied as e:
+                        res = [res, str(e)]
+                else:
+                    user, op, *args = st
+                    out = getattr(s, op)(user, *args) if op in first else getattr(s, op)(args[0], user, *args[1:])
+                    res = [i["rule"] for i in out["issues"]] if "issues" in out else out
+            except Denied as e:
+                res = "denied: " + str(e)
+            except KeyError:
+                res = "denied"
+        want.append(json.loads(json.dumps([res, s.state()])))
+    js = node("""
+const {Studio, Denied} = require(process.argv[1] + '/studio.js'), i = JSON.parse(require('fs').readFileSync(0, 'utf8')), s = new Studio(i.data), out = [];
+for (const st of i.steps) {
+  let res = null;
+  if (st[0] === 'NOW') s.nowAt = st[1];
+  else try {
+    if (st[0] === 'PLAN') { res = s.makePlan(st[1], st[2], st[3]); try { res = [res, s.applyPlan(st[1], res)]; } catch (e) { if (!(e instanceof Denied)) throw e; res = [res, e.message]; } }
+    else { const [user, op, ...a] = st, f = i.camel[op] || op, r = i.first.includes(op) ? s[f](user, ...a) : s[f](a[0], user, ...a.slice(1)); res = r.issues ? r.issues.map(x => x.rule) : r; }
+  } catch (e) { if (!(e instanceof Denied)) throw e; res = e.message.startsWith('no fix') ? 'denied' : 'denied: ' + e.message; }
+  out.push([res, s.state()]);
+}
+process.stdout.write(JSON.stringify(out));
+""", {"data": data, "steps": STEPS, "camel": camel, "first": first})
+    for st, a, b in zip(STEPS, want, js):
+        assert b[0] == a[0], st
+        assert b[1] == a[1], st
+    assert sum(isinstance(w[0], str) and w[0].startswith("denied") for w in want) > 8 and s.posts["P-08"]["version"] >= 1

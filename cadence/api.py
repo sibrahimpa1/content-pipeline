@@ -9,10 +9,19 @@ local use only. A worker thread runs due jobs; stop the server and it finishes t
 
     GET  /healthz, /readyz                       alive; database and worker fine
     GET  /api/posts                              every post with its checks, approvals and slot
+    POST /api/posts {channel, angle, text}       a new post (writer)
     PUT  /api/posts/{id} {text, alt}             edit (writer)
+    POST /api/posts/{id}/restore {version}; GET /api/posts/{id}/diff?a=1&b=3
     POST /api/posts/{id}/submit|approve          the review flow (roles from the studio)
     POST /api/posts/{id}/changes {note}
     POST /api/posts/{id}/schedule {day, hour}    within the calendar rules
+    POST /api/posts/{id}/hold {day, hour}        keep a slot for a post still in review
+    POST /api/posts/{id}/unschedule|reopen
+    POST /api/plans {kind, ...}                  preview a plan, a shift or a resume; nothing moves
+    POST /api/plans/{id}/apply {only}, /undo     all or none
+    POST /api/pauses {channels, why}; POST /api/pauses/{id}/resume {plan, only}
+    GET  /api/claims; POST /api/claims/{id}/correct {value, why}, /withdraw {why}
+    POST /api/live-fixes/{id} {how}              close a published post that stated a corrected claim
     POST /api/week/queue                         queue a publish job per scheduled post, held to its slot
     POST /api/brand/banned {word, why}           ban a word; every post in flight is rechecked
     GET  /api/results, /api/proposals, /api/reports
@@ -25,7 +34,7 @@ import contextlib
 import logging
 import os
 import threading
-from typing import Any, Optional
+from typing import Any, List, Literal, Optional
 
 try:
     from fastapi import Depends, FastAPI, HTTPException, Request
@@ -59,6 +68,46 @@ if FastAPI:
     class Word(BaseModel):
         word: str = Field(max_length=200)
         why: str = Field("", max_length=300)
+
+    class New(BaseModel):
+        channel: str = Field(max_length=20)
+        angle: str = Field(min_length=1, max_length=120)
+        text: str = Field(min_length=1, max_length=5000)
+        image: Optional[str] = Field(None, max_length=200, pattern=r"^[\w.-]+$")
+        alt: Optional[str] = Field(None, max_length=1000)
+
+    class Version(BaseModel):
+        version: StrictInt
+
+    class Plan(BaseModel):
+        kind: Literal["plan", "shift", "resume"]
+        posts: Optional[List[str]] = Field(None, max_length=200)
+        hours: int = Field(0, ge=-168, le=168)
+        snap: bool = False
+        rearrange: bool = False
+        in_review: bool = False
+        max_per_day: Optional[int] = Field(None, ge=1, le=10)
+        min_gap_hours: Optional[int] = Field(None, ge=0, le=24)
+        start: Optional[int] = Field(None, ge=0, le=168)
+        channels: Optional[List[str]] = Field(None, max_length=10)
+
+    class Only(BaseModel):
+        only: Optional[List[str]] = Field(None, max_length=200)
+        plan: Optional[str] = Field(None, max_length=20)
+
+    class Pause(BaseModel):
+        channels: List[str] = Field(min_length=1, max_length=10)
+        why: str = Field(min_length=1, max_length=300)
+
+    class Correct(BaseModel):
+        value: str = Field(min_length=1, max_length=20)
+        why: str = Field(min_length=1, max_length=300)
+
+    class Why(BaseModel):
+        why: str = Field(min_length=1, max_length=300)
+
+    class How(BaseModel):
+        how: Literal["edited", "correction posted", "taken down"]
 
     class Setting(BaseModel):
         value: Any = None
@@ -176,6 +225,71 @@ def make_app(svc, tokens=None, dev=False, worker=None):
     def posts(user: str = Depends(caller)):
         with svc.look() as st:
             return [st.view(p) for p in sorted(st.posts)]
+
+    @app.post("/api/posts", status_code=201)
+    def create(body: New, user: str = Depends(caller)):
+        return svc.act(user, "create", body.channel, body.angle, body.text, body.image, body.alt)
+
+    @app.get("/api/posts/{pid}/diff")
+    def diff(pid: str, a: int, b: int, user: str = Depends(caller)):
+        with svc.look() as st:
+            return st.compare(pid, a, b)
+
+    @app.post("/api/posts/{pid}/restore")
+    def restore(pid: str, body: Version, user: str = Depends(caller)):
+        return svc.act(user, "restore", pid, body.version)
+
+    @app.post("/api/posts/{pid}/hold")
+    def hold(pid: str, body: Slot, user: str = Depends(caller)):
+        return svc.act(user, "hold_slot", pid, body.day, body.hour)
+
+    @app.post("/api/posts/{pid}/unschedule")
+    def unschedule(pid: str, user: str = Depends(caller)):
+        return svc.act(user, "unschedule", pid)
+
+    @app.post("/api/posts/{pid}/reopen")
+    def reopen(pid: str, user: str = Depends(caller)):
+        return svc.act(user, "reopen", pid)
+
+    @app.post("/api/plans", status_code=201)
+    def preview(body: Plan, user: str = Depends(caller)):
+        rules = {k: v for k, v in (("max_per_day", body.max_per_day), ("min_gap_hours", body.min_gap_hours)) if v is not None}
+        return svc.preview(user, body.kind, posts=body.posts, hours=body.hours, snap=body.snap, rearrange=body.rearrange, in_review=body.in_review,
+                           rules=rules or None, start=body.start, channels=body.channels)
+
+    @app.post("/api/plans/{plan_id}/apply")
+    def apply(plan_id: str, body: Only, user: str = Depends(caller)):
+        return svc.apply(user, plan_id, body.only)
+
+    @app.post("/api/plans/{plan_id}/undo")
+    def undo(plan_id: str, user: str = Depends(caller)):
+        return svc.undo(user, plan_id)
+
+    @app.post("/api/pauses", status_code=201)
+    def pause(body: Pause, user: str = Depends(caller)):
+        return svc.act(user, "pause", body.channels, body.why)
+
+    @app.post("/api/pauses/{pause_id}/resume")
+    def resume(pause_id: str, body: Only, user: str = Depends(caller)):
+        return svc.resume(user, pause_id, body.plan, body.only)
+
+    @app.get("/api/claims")
+    def claims(user: str = Depends(caller)):
+        with svc.look() as st:
+            return {"claims": st.ledger["claims"], "changes": st.ledger["changes"], "live_fixes": st.fixes,
+                    "used_by": {c["id"]: [p for p in sorted(st.posts) if any(u["id"] == c["id"] for u in st.view(p)["claims"])] for c in st.ledger["claims"]}}
+
+    @app.post("/api/claims/{cid}/correct")
+    def correct(cid: str, body: Correct, user: str = Depends(caller)):
+        return svc.act(user, "correct_claim", cid, body.value, body.why)
+
+    @app.post("/api/claims/{cid}/withdraw")
+    def withdraw(cid: str, body: Why, user: str = Depends(caller)):
+        return svc.act(user, "withdraw_claim", cid, body.why)
+
+    @app.post("/api/live-fixes/{fid}")
+    def close_fix(fid: str, body: How, user: str = Depends(caller)):
+        return svc.act(user, "close_fix", fid, body.how)
 
     @app.put("/api/posts/{pid}")
     def edit(pid: str, body: Edit, user: str = Depends(caller)):

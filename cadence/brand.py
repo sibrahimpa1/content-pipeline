@@ -6,28 +6,14 @@ apply in one click. web/brand.js is a port of this file for live checks in the
 editor; tests/test_parity.py keeps the two identical."""
 import re
 
-from .data import BRAND, CAMPAIGN, SOURCE, SOURCE_URL
+from . import claims as ledger
+from .data import BRAND, CAMPAIGN, SOURCE_URL
 
-NUM = re.compile(r"\d+(?:[.,]\d+)?%?")
 EMOJI = re.compile("[\U0001F300-\U0001FAFF☀-➿]")
-
-
-def source_numbers():
-    text = " ".join(SOURCE["paragraphs"]) + " " + SOURCE["title"]
-    return {n.replace(",", ".") for n in NUM.findall(text)}
 
 
 def utm(channel):
     return f"{SOURCE_URL}?utm_source={channel}&utm_medium=social&utm_campaign={CAMPAIGN}"
-
-
-def sentence_of(n):
-    for p in SOURCE["paragraphs"]:
-        if n.rstrip("%") in p:
-            for s in re.split(r"(?<=[.!?])\s+", p):
-                if n.rstrip("%") in s:
-                    return s
-    return None
 
 
 def term(w):
@@ -46,14 +32,34 @@ def check(post, kit=None):
     def add(rule, sev, msg, fix=None, span=None):
         out.append({"rule": rule, "severity": sev, "message": msg, "fix": fix, "span": span})
 
-    known = source_numbers()
-    skip = [m.span() for m in re.finditer(r"https?://\S+|#\w+|\b\d+/\d+\b", text)]
-    for m in NUM.finditer(text):
-        n = m.group(0).replace(",", ".")
-        if any(a <= m.start() < b for a, b in skip):
-            continue
-        if n not in known:  # 40% is not in an article that says 40 teams
-            add("claim", "block", f"{n} isn't in the article. Every number has to come from the source.", span=[m.start(), m.end()])
+    claims = kit["claims"]
+    skip = [m.span() for m in ledger.SKIP.finditer(text)]
+    for where, found in (("", ledger.numbers(text)), (" in the alt text", ledger.numbers(post.get("alt") or ""))):
+        for n, a, b, unit in found:
+            c, state = ledger.lookup(claims, n)
+            span = None if where else [a, b]
+            if c is None:
+                add("claim", "block", f"{n}{where} isn't in the article. Every number has to come from the source.", span=span)
+            elif state == "corrected":
+                add("corrected", "block", f"{n}{where} was corrected to {c['value']}.", fix=None if where else {"kind": "number", "from": n, "to": c["value"]}, span=span)
+            elif state == "withdrawn":
+                add("withdrawn", "block", f"{n}{where} was withdrawn from the article.", span=span)
+            elif unit and c["units"] and unit not in c["units"] and unit in {u for x in claims for u in x["units"]}:
+                add("unit", "block", f"In the article {n} counts {' and '.join(u + 's' for u in c['units'])}, not {unit}s.", span=span)
+    said = [c for c in claims if c["kind"] == "quote"]
+    for q, a, b in ledger.quotes(text):
+        c = next((c for c in said if ledger.norm(q) in ledger.norm(c["value"])), None)
+        if c is None:
+            words = set(ledger.norm(q).split())
+            near = [c for c in said if c["status"] == "current" and len(words & set(ledger.norm(c["value"]).split())) * 5 >= len(words) * 3]
+            add("quote", "block", "The quote isn't word for word what the article says." if near else "This quote isn't in the article.",
+                fix={"kind": "replace", "from": q, "to": near[0]["value"]} if near else None, span=[a, b])
+    for u in ledger.used(post, claims):
+        c = next(c for c in claims if c["id"] == u["id"])
+        if c["kind"] == "quote" and c["status"] == "withdrawn":
+            add("withdrawn", "block", f"The quote from {c['speaker'] or 'the article'} was withdrawn.")
+        elif c["kind"] == "quote" and c["channels"] and post["channel"] not in c["channels"]:
+            add("consent", "block", f"{c['speaker']} agreed to be quoted on {' and '.join(kit['channels'][x]['name'] for x in c['channels'])}, not {ch['name']}.")
     for w in kit["banned"]:
         for m in re.finditer(term(w), low):
             add("banned", "block", f"“{text[m.start():m.end()]}” is on the banned-words list.", span=[m.start(), m.end()])
@@ -103,6 +109,8 @@ def apply_fix(text, fix):
     k = fix["kind"]
     if k == "replace":
         return text.replace(fix["from"], fix["to"], 1)
+    if k == "number":
+        return ledger.put_number(text, fix["from"], fix["to"])
     if k == "append":
         return text.rstrip() + fix["text"]
     if k == "exclamations":
@@ -134,7 +142,7 @@ def apply_fix(text, fix):
 def fix_all(post, kit=None):
     """Apply every mechanical fix, re-checking after each one."""
     text = post["text"]
-    for _ in range(10):
+    for _ in range(30):
         fixes = [i["fix"] for i in check(dict(post, text=text), kit) if i["fix"]]
         if not fixes:
             break
@@ -146,7 +154,8 @@ def requires(post, kit=None):
     """Who must approve, decided by what the post says."""
     kit = kit or BRAND
     need = ["brand"]
-    if any(p.lower() in post["text"].lower() for p in kit["quoted_people"]) or re.search(r"\d+%", post["text"]):
+    if any(p.lower() in post["text"].lower() for p in kit["quoted_people"]) or re.search(r"\d+%", post["text"]) \
+            or any(c["kind"] == "quote" and c["id"] in {u["id"] for u in ledger.used(post, kit["claims"])} for c in kit["claims"]):
         need.append("legal")
     return need
 

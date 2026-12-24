@@ -34,6 +34,9 @@ Behind the studio is a production-shaped service (`cadence/service.py`, `cadence
 - **Publishing is a job per post**, keyed by post, version and slot, and held until the slot. State, jobs and audit entries are saved in one transaction, and jobs are leased: if the worker dies right after a channel accepted a post, the next run asks the channel for the idempotency key before sending again. A post more than two hours late waits for a new slot, so an outage doesn't end in a burst. At send time it checks again that the approvals match the current version and that the post passes the current brand kit. A rate limit retries with the same idempotency key, so nothing posts twice; an expired channel token waits in the error queue until an admin reconnects the channel.
 - **Results against forecast.** A day after a post goes out, its results are pulled and compared with the forecast its slot was chosen on. The best-time model learns from the gap, and posts still waiting are checked against what it learned. When a free slot now looks clearly better, the brand lead gets a proposal to move the post; nothing moves on its own.
 - **Rule changes reach posts early.** When the brand lead bans a word, every post in review, approved or scheduled is rechecked at once. Posts that now break a rule go back to the writer with a note, and their publish jobs stand down, days before send time.
+- **Plans.** Posts are placed by branch and bound over every free hour: forecast engagement, minus crowding on a channel and repeating a key point across channels, within hard rules (window, blackout, spacing, embargoes, expected reviews). Each move comes with its reason; applying is all or nothing and can be undone.
+- **A claim ledger** built from the article: a corrected number blocks every post that still states it, with a one-click fix, and lists the published ones to repair. Quotes must be word for word, on the channels the person agreed to.
+- **A pause** stops sending at once. Resuming gives the held posts new slots instead of a burst.
 - **A weekly report** to Slack and email: what went out, what was held, results against forecast, and which key points of the article reached each channel.
 - **Roles and a hash-chained audit log**, adapters with mocks for LinkedIn, Instagram, X, Slack, email and Claude, **structured JSON logs**, SQLite for jobs and state, and a FastAPI service.
 
@@ -67,6 +70,9 @@ docker compose up --build            # http://localhost:8007
 |---|---|
 | `GET /api/posts` | Every post with its checks, approvals and slot (`Authorization: Bearer <token>`) |
 | `POST /api/posts/{id}/submit\|approve`, `POST /api/posts/{id}/schedule` | The review flow and the calendar rules |
+| `POST /api/plans`, `/api/plans/{id}/apply\|undo` | Preview a plan (place posts, shift several, resume after a pause), apply it whole or in part, undo it |
+| `POST /api/pauses`, `/api/pauses/{id}/resume` | Stop sending on some channels at once; resume with new slots for what was held |
+| `GET /api/claims`, `POST /api/claims/{id}/correct\|withdraw` | The claim ledger: posts that state the old number go back to the writer |
 | `POST /api/week/queue` | A publish job per scheduled post, held to its slot; safe to press twice |
 | `POST /api/brand/banned` | Ban a word; every post in flight is rechecked |
 | `GET /api/results`, `/api/proposals`, `/api/reports`; `POST /api/proposals/{id}/accept\|decline` | Results, moves and the weekly report |

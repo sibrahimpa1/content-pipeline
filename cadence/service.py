@@ -7,9 +7,11 @@ roles and a hash-chained audit log.
   rate limit retries with backoff and the request keeps its idempotency key, so nothing posts twice.
   An expired channel token goes to the error queue until an admin reconnects the channel.
 - A day after a post goes out, a metrics job pulls its results and compares them with the forecast
-  the slot was chosen on. The best-time model learns from the gap, and posts still waiting are
-  checked against what it learned: when a free slot now looks clearly better, the brand lead gets a
-  proposal to move the post. Nothing moves on its own.
+  the slot was chosen on. The best-time model learns from the gap (model.py), and posts still waiting
+  are checked against it: when a free slot now looks clearly better, the brand lead gets a proposal
+  with the chance that it really is. Nothing moves on its own.
+- Plans (place, shift, resume) are previewed, kept, applied all or none, and can be undone. A pause
+  stops sending at once; resuming gives what it held back new slots instead of a late burst.
 - When the brand lead changes the brand kit, a recheck job runs every post in review, approved or
   scheduled against the new rules at once. Posts that now break a rule go back to the writer with a
   note, and their queued publish jobs stand down, days before send time.
@@ -21,24 +23,23 @@ from __future__ import annotations
 import calendar
 import contextlib
 import logging
-import math
 import time
 
-from . import brand
-from .data import BRAND, KEY_POINTS, WEEK
+from . import brand, model
+from .data import WEEK
 from .platform.adapters import Mock
 from .platform.audit import Audit
 from .platform.auth import Forbidden, Roles
 from .platform.jobs import Jobs, Permanent
 from .platform.store import Store
-from .studio import PEAKS, Denied, Studio, engagement
+from .studio import PEAKS, Denied, Studio, engagement, peak_of
 
 log = logging.getLogger("cadence")
 
 USERS = {"nora": {"name": "Nora Lind", "role": "Writer"}, "sam": {"name": "Sam Okafor", "role": "Brand lead"},
          "priya": {"name": "Priya Raman", "role": "Legal"}, "omar": {"name": "Omar Haddad", "role": "Admin"}}
 PERMISSIONS = {
-    "week.queue": ["Writer", "Brand lead"], "brand.edit": ["Brand lead"], "proposal.decide": ["Brand lead"],
+    "week.queue": ["Writer", "Brand lead"], "brand.edit": ["Brand lead"], "proposal.decide": ["Brand lead"], "sending.resume": ["Brand lead", "Admin"],
     "report.send": ["Brand lead", "Admin"], "channel.reconnect": ["Admin"], "errors.manage": ["Admin"],
     "settings.edit": ["Admin"], "read": ["Writer", "Brand lead", "Legal", "Admin"], "admin.read": ["Admin"],
 }
@@ -66,19 +67,9 @@ def fmt(ts):
     return f"{time.strftime('%a', t)} {t.tm_mday} {time.strftime('%b', t)} {t.tm_hour:02d}:{t.tm_min:02d}"
 
 
-def peak_of(channel, day, hour):
-    """Which of the channel's audience peaks a slot rides on (the strongest one at that hour)."""
-    best, idx = 0, 0
-    for i, (days, h, w) in enumerate(PEAKS[channel]):
-        if day in days:
-            v = w * math.exp(-((hour - h) ** 2) / 2.2)
-            if v > best:
-                best, idx = v, i
-    return idx
-
-
 class Service:
-    def __init__(self, studio=None, store=None, adapters=None):
+    def __init__(self, studio=None, store=None, adapters=None, history=()):
+        """history: earlier results as (channel, peak index, ratio to forecast), so the model starts with evidence."""
         self.s = store or Store()
         self.audit = Audit(self.s)
         self.jobs = Jobs(self.s, self.audit, base_delay=60)
@@ -91,8 +82,12 @@ class Service:
         for k, v in DEFAULT_SETTINGS.items():
             if self.s.setting(k) is None:
                 self.s.set_setting(k, v)
-        if self.s.setting("learned") is None:
-            self.s.set_setting("learned", {c: [1.0] * len(PEAKS[c]) for c in PEAKS})
+        if self.s.setting("evidence") is None:
+            ev = {c: [[] for _ in PEAKS[c]] for c in PEAKS}
+            for c, i, ratio in history:
+                ev[c][i].append(ratio)
+            with self.change():
+                self._teach(ev)
         self.jobs.handler("post.publish")(lambda p, j: self._publish(p, j))
         self.jobs.handler("metrics.pull")(lambda p, j: self._metrics(p))
         self.jobs.handler("brand.recheck")(lambda p, j: self._recheck(p))
@@ -140,19 +135,27 @@ class Service:
                 self._rev = rev
                 raise
 
-    ACTIONS = ("edit", "fix", "submit", "approve", "request_changes", "suggest", "schedule", "auto_schedule")
+    ACTIONS = ("create", "edit", "fix", "restore", "reopen", "submit", "approve", "request_changes", "suggest", "schedule", "hold_slot", "unschedule",
+               "set_priority", "auto_schedule", "correct_claim", "withdraw_claim", "close_fix", "pause")
+    NO_TARGET = ("auto_schedule", "create", "pause")  # these take the user first
 
     def act(self, user, action, *args, **kw):
         """A studio action by a person: saved, and in the audit log whether it worked or was refused."""
         if action not in self.ACTIONS:
             raise KeyError(action)
         role = USERS.get(user, {}).get("role")
-        first = [user] if action == "auto_schedule" else [args[0], user]
-        target = "campaign:first-week" if action == "auto_schedule" else f"post:{args[0]}"
+        bare = action in self.NO_TARGET
+        verb = {"correct_claim": "claim.corrected", "withdraw_claim": "claim.withdrawn", "close_fix": "live.fixed", "pause": "sending.paused"}.get(action, f"post.{action}")
+        target = "campaign:first-week" if bare else f"{ {'claim': 'claim', 'live': 'fix'}.get(verb.split('.')[0], 'post') }:{args[0]}"
         try:
             with self.change() as st:
-                out = getattr(st, action)(*first, *args[1:], **kw)
-                self.audit.record(user, f"post.{action}", target, self._what(action, args, kw), role)
+                out = getattr(st, action)(user, *args, **kw) if bare else getattr(st, action)(args[0], user, *args[1:], **kw)
+                self.audit.record(user, verb, f"post:{out['id']}" if action == "create" else target, self._what(action, args, kw), role)
+                if action in ("correct_claim", "withdraw_claim") and (out["pulled"] or out["live"]):
+                    ch = st.ledger["changes"]
+                    self.notify(f"{args[0]} changed: {', '.join(out['pulled']) or 'nothing'} went back to the writer, {', '.join(out['live']) or 'nothing'} is already live.", f"notify:claim:{args[0]}:{len(ch)}")
+                if action == "pause":
+                    self.notify(f"{USERS[user]['name']} paused sending on {', '.join(CHANNEL[c] for c in out['channels'])}: {out['why']}", f"notify:pause:{out['id']}")
                 return out
         except Denied as e:
             self.audit.record(user, "refused", f"post.{action}", {"post": args[0] if args else None, "why": str(e)}, role)
@@ -163,7 +166,73 @@ class Service:
             return {"slot": list(args[1:3])}
         if action in ("submit", "approve", "edit", "fix"):
             return {"version": self.studio.posts[args[0]]["version"]}
-        return {"note": args[1]} if action == "request_changes" else {}
+        if action == "correct_claim":
+            return {"to": args[1], "why": args[2]}
+        if action == "pause":
+            return {"channels": list(args[0]), "why": args[1]}
+        return {"note": args[1]} if action in ("request_changes", "withdraw_claim", "close_fix") else {}
+
+    # ---------------------------------------------------------------- plans
+    PLAN_PERMISSION = "week.queue"
+
+    def preview(self, user, kind, **opts):
+        """Work out a plan and keep it, so it can be looked at, applied in part, and undone."""
+        self._require(user, self.PLAN_PERMISSION)
+        with self.change() as st:
+            plan = st.make_plan(user, kind, **opts)
+            pid = f"L{len(self.s.list('plan')) + 1}"
+            self.s.put("plan", pid, dict(plan, id=pid, by=user, at=self.now()), status="preview")
+        return self.s.get("plan", pid)
+
+    def _plan(self, plan_id, status):
+        pl = self.s.get("plan", plan_id)
+        if pl is None:
+            raise KeyError(plan_id)
+        if pl["_status"] != status:
+            raise Denied(f"this plan is {pl['_status']}")
+        return pl, {k: v for k, v in pl.items() if not k.startswith("_")}
+
+    def apply(self, user, plan_id, only=None):
+        self._require(user, self.PLAN_PERMISSION)
+        with self.change() as st:
+            pl, data = self._plan(plan_id, "preview")
+            if pl["kind"] == "resume":
+                raise Denied("resume sending to use this plan")
+            done = st.apply_plan(user, data, only)
+            self.s.put("plan", plan_id, dict(data, undo=done["undo"]), status="applied", expect_version=pl["_version"])
+            self.audit.record(user, "plan.applied", f"plan:{plan_id}", {"kind": pl["kind"], "moved": done["moved"]}, USERS[user]["role"])
+            self.queue_week(user)
+        return self.s.get("plan", plan_id)
+
+    def undo(self, user, plan_id):
+        self._require(user, self.PLAN_PERMISSION)
+        with self.change() as st:
+            pl, data = self._plan(plan_id, "applied")
+            back = st.undo_plan(user, data["undo"])
+            self.s.put("plan", plan_id, data, status="undone", expect_version=pl["_version"])
+            self.audit.record(user, "plan.undone", f"plan:{plan_id}", {"posts": back}, USERS[user]["role"])
+            self.queue_week(user)
+        return self.s.get("plan", plan_id)
+
+    def resume(self, user, pause_id, plan_id=None, only=None):
+        """Start sending again. Posts the pause held back take the slots of a resume plan; without one
+        they go back to approved, so nothing fires late the moment sending starts."""
+        self._require(user, "sending.resume")
+        with self.change() as st:
+            moved = []
+            if plan_id:
+                pl, data = self._plan(plan_id, "preview")
+                if pl["kind"] != "resume":
+                    raise Denied("that isn't a resume plan")
+                moved = st.apply_plan(user, data, only)["moved"]
+                self.s.put("plan", plan_id, data, status="applied", expect_version=pl["_version"])
+            for i in st.displaced():
+                st.posts[i]["slot"], st.posts[i]["status"] = None, "approved"
+            st.resume(user, pause_id)
+            self.audit.record(user, "sending.resumed", f"pause:{pause_id}", {"moved": moved}, USERS[user]["role"])
+            if self.roles.can(user, "week.queue"):
+                self.queue_week(user)
+        return {"moved": moved}
 
     def notify(self, text, key, via="Slack", to=None):
         self.jobs.enqueue("notify", {"text": text, "via": via, "to": to}, key=key)
@@ -194,6 +263,10 @@ class Service:
             return "its approvals don't match the current version", "changes_requested"
         if any(i["severity"] == "block" for i in brand.check(p, self.studio.kit())):
             return "it breaks a brand rule added after it was approved", "changes_requested"
+        d, h = self.slot_now()
+        early = next((why for until, why in self.studio._gates(p) if d * 24 + h < until), None)
+        if early:
+            return early, "approved"
         late = (self.now() - slot_ts(*slot)) / 3600
         if late > self.s.setting("max_late_hours"):  # after an outage, don't fire a day of posts at once
             return f"its slot passed {late:.0f} hours ago", "approved"
@@ -208,6 +281,9 @@ class Service:
             if not p or p["status"] != "scheduled" or p["version"] != pl["version"] or p["slot"] != pl["slot"]:
                 return {"skipped": "superseded: the post changed or moved after this job was queued"}
             unsure = bool(p.get("sending"))
+            stop = st.paused(p["channel"])
+            if stop and not unsure:
+                return {"paused": stop["id"]}  # the post keeps its place until someone resumes with a plan
             why, back = (None, None) if unsure else self._why_not(p, pl["slot"])
             if why:
                 p["status"], p["slot"] = back, None
@@ -220,7 +296,13 @@ class Service:
             channel, parts = p["channel"], st.view(p["id"]).get("thread") or [p["text"]]
         api = self.adapters[CHANNEL[channel]]
         try:
-            if not (unsure and api.call("lookup", idempotency_key=key).get("found")):
+            if unsure and api.call("lookup", idempotency_key=key).get("found"):
+                pass  # it arrived the first time
+            elif stop:
+                with self.change() as st:
+                    st.posts[pl["post"]].pop("sending", None)
+                return {"paused": stop["id"]}
+            else:
                 api.call("publish", post=pl["post"], idempotency_key=key, parts=len(parts))
         except ChannelError as e:  # the channel answered: nothing was posted
             with self.change() as st:
@@ -255,7 +337,18 @@ class Service:
 
     # ---------------------------------------------------------------- results and learning
     def learned(self, channel, day, hour):
-        return round(engagement(channel, day, hour) * self.s.setting("learned")[channel][peak_of(channel, day, hour)], 3)
+        return self.studio.score(channel, day, hour) / 1000
+
+    def _teach(self, evidence):
+        """Turn the evidence into the multipliers every forecast and plan uses."""
+        self.s.set_setting("evidence", evidence)
+        self.studio.learned = {c: [model.posterior(r)["mult"] for r in evidence[c]] for c in evidence}
+        self.s.set_setting("learned", self.studio.learned)
+
+    def chance(self, channel, a, b):
+        """Percent chance that slot a does better than slot b on a channel."""
+        ev, (i, j) = self.s.setting("evidence")[channel], (peak_of(channel, *a), peak_of(channel, *b))
+        return model.chance_better(engagement(channel, *a), model.posterior(ev[i]), engagement(channel, *b), model.posterior(ev[j]), i == j)
 
     def _metrics(self, pl):
         sent = self.s.get("sent", pl["post"])
@@ -266,7 +359,7 @@ class Service:
         r = self.adapters[CHANNEL[c]].call("insights", post=pl["post"])
         if r["impressions"] <= 0:
             raise ConnectionError(f"{CHANNEL[c]} has no impressions yet")
-        with self.s.tx():
+        with self.change():
             return self._learn(pl, r, c, d, h)
 
     def _learn(self, pl, r, c, d, h):
@@ -274,10 +367,10 @@ class Service:
         forecast = BASE_RATE[c] * engagement(c, d, h)
         ratio = round(rate / forecast, 2)
         i = peak_of(c, d, h)
-        L = self.s.setting("learned")
-        old = L[c][i]
-        L[c][i] = round(old * 0.5 + ratio * 0.5, 2)  # move halfway towards what we saw: one post is evidence, not proof
-        self.s.set_setting("learned", L)
+        old, ev = self.studio.learned[c][i], self.s.setting("evidence")
+        ev[c][i].append(ratio)
+        self._teach(ev)
+        L = self.studio.learned
         days, ph, _ = PEAKS[c][i]
         self.s.put("result", pl["post"], {"post": pl["post"], "channel": c, "slot": [d, h], "impressions": r["impressions"], "engagements": r["engagements"],
                                           "rate": round(rate, 4), "forecast": round(forecast, 4), "ratio": ratio, "peak": f"{int(ph)}:{int(ph % 1 * 60):02d}",
@@ -304,7 +397,7 @@ class Service:
                 ex = self.s.get("proposal", p["id"])
                 if ex and ex.get("_status") == "open":
                     continue
-                self.s.put("proposal", p["id"], {"post": p["id"], "channel": channel, "from": p["slot"], "to": [best[1], best[2]], "now": cur, "then": best[0],
+                self.s.put("proposal", p["id"], {"post": p["id"], "channel": channel, "from": p["slot"], "to": [best[1], best[2]], "now": cur, "then": best[0], "chance": self.chance(channel, best[1:], p["slot"]),
                                                  "because": because, "at": self.now()}, status="open")
                 self.audit.record("system", "move.proposed", f"post:{p['id']}", {"to": [best[1], best[2]], "because": because})
                 self.notify(f"Results from {because} suggest moving {p['id']} to {WEEK['days'][best[1]]} {best[2]}:00.", f"notify:move:{p['id']}:{best[1]}-{best[2]}")
@@ -348,7 +441,7 @@ class Service:
                 live.append(p["id"])
             if p["status"] in ("in_review", "approved", "scheduled") and hit and not p.get("sending"):
                 was = p["status"]
-                p["status"], p["slot"], p["approvals"] = "changes_requested", None, {}
+                self.studio._send_back(p)
                 p["comments"].append({"by": "brand kit", "text": f"“{pl['word']}” was added to the banned words. {pl['why']}".strip()})
                 self.studio._log("brand kit", "pulled back", post=p["id"], word=pl["word"])
                 pulled.append({"post": p["id"], "was": was})
@@ -371,8 +464,8 @@ class Service:
         rows = [r for r in res.values()]
         avg = round(sum(r["ratio"] for r in rows) / len(rows), 2) if rows else None
         best = max(rows, key=lambda r: r["ratio"]) if rows else None
-        kp = {k["id"]: sorted({posts[s["post"]]["channel"] for s in sent if any(a.lower() in posts[s["post"]]["text"].lower() for a in k["anchors"])}) for k in KEY_POINTS}
-        held = sorted(p["id"] for p in posts.values() if any(c["by"] in ("publisher", "brand kit") for c in p["comments"]))
+        kp = {k["id"]: sorted({posts[s["post"]]["channel"] for s in sent if any(a.lower() in posts[s["post"]]["text"].lower() for a in k["anchors"])}) for k in self.studio.ledger["key_points"]}
+        held = sorted(p["id"] for p in posts.values() if any(c["by"] in ("publisher", "brand kit", "claims") for c in p["comments"]))
         rep = {"week": pl["week"], "published": len(sent), "reach": reach, "vs_forecast": avg, "best": best and best["post"],
                "held": held, "key_points": kp, "unpublished": [p["id"] for p in posts.values() if p["status"] not in ("published",)], "at": self.now()}
         self.s.put("report", pl["week"], rep, status="sent")

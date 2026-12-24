@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import evals
 from .data import BRAND, CAMPAIGN, KEY_POINTS, SOURCE, SOURCE_URL, USERS, WEEK
-from .studio import RECORDED, Studio
+from .studio import PEAKS, RECORDED, Studio, engagement
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
@@ -67,10 +67,20 @@ def svc_payload():
             "channels": CHANNEL, "peaks": {c: [[list(d), h, w] for d, h, w in v] for c, v in __import__("cadence.studio", fromlist=["PEAKS"]).PEAKS.items()}}
 
 
+def engine(st):
+    """What web/studio.js needs besides the studio's state."""
+    from .data import REVIEWS_PER_DAY
+    from .studio import peak_of
+    hours = [(a // 24, a % 24) for a in range(len(st.week["days"]) * 24)]
+    return {"brand": BRAND, "url": SOURCE_URL, "campaign": CAMPAIGN, "users": USERS, "week": st.week, "reviews": REVIEWS_PER_DAY,
+            "engagement": {c: [engagement(c, d, h) for d, h in hours] for c in PEAKS}, "peak": {c: [peak_of(c, d, h) for d, h in hours] for c in PEAKS},
+            "suggestions": {k.split(":")[1]: v for k, v in st.recorded.items() if k.startswith("suggest:")}}
+
+
 def payload():
     s = seeded()
     week = dict(WEEK, blackout={str(k): v for k, v in WEEK["blackout"].items()})
-    return {"brand": BRAND, "source": SOURCE, "url": SOURCE_URL, "campaign": CAMPAIGN, "key_points": KEY_POINTS, "users": USERS, "week": week,
+    return {"brand": BRAND, "source": SOURCE, "url": SOURCE_URL, "campaign": CAMPAIGN, "key_points": KEY_POINTS, "users": {k: v for k, v in USERS.items() if v["role"] != "admin"}, "week": week,
             "posts": s.posts, "log": s.log, "suggestions": {k.split(":")[1]: v for k, v in RECORDED.items() if k.startswith("suggest:")},
             "evals": evals.run(), "svc": svc_payload()}
 

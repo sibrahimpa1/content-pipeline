@@ -1,5 +1,6 @@
 """Synthetic workspace: Fieldnote (a made-up field-service scheduling product),
 one source article, its key points, the brand kit, the team and a week to fill."""
+from . import claims
 
 COMPANY = "Fieldnote"
 CAMPAIGN = "first-week"
@@ -44,10 +45,18 @@ BRAND = {
     "max_exclamations": 1,
 }
 
+# What the team decided about claims in the article. Everything else in the ledger is read from the text.
+CLAIM_TERMS = {
+    "31%": {"embargo": [1, 9], "why": "the study is published then"},
+    "Rina Osei": {"speaker": True, "channels": ["linkedin", "x"]},
+}
+BRAND["claims"] = claims.build(SOURCE, CLAIM_TERMS)
+
 USERS = {
     "nora": {"name": "Nora Lind", "role": "writer", "title": "Content marketer"},
     "sam": {"name": "Sam Okafor", "role": "brand", "title": "Brand lead"},
     "priya": {"name": "Priya Raman", "role": "legal", "title": "Legal counsel"},
+    "omar": {"name": "Omar Haddad", "role": "admin", "title": "Marketing operations"},
 }
 
 WEEK = {
@@ -58,3 +67,5 @@ WEEK = {
     "min_gap_hours": 4,         # per channel
     "max_per_day": 2,           # per channel
 }
+
+REVIEWS_PER_DAY = {"brand": 4, "legal": 2}  # what each reviewer gets through, for planning ahead of approvals
