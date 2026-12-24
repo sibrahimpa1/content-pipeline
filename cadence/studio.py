@@ -271,9 +271,12 @@ class Studio:
         return self.view(pid)
 
     # ------------------------------------------------------------ claims
-    def correct_claim(self, cid, user, new, why):
+    def correct_claim(self, cid, user, new, why, carry=False):
         """Correct a number in the article. Posts in flight that state the old one go back to the
-        writer; published ones become fixes that someone has to close."""
+        writer; published ones become fixes that someone has to close.
+
+        carry: put the new number into the posts in flight instead, as a new version that goes back to
+        review and keeps its slot. A post that breaks another rule still goes to the writer."""
         if self.role(user) not in ("brand", "legal"):
             raise Denied("brand or legal corrects claims")
         if not why.strip():
@@ -287,7 +290,7 @@ class Studio:
             raise Denied(str(e))
         now = next(c["value"] for c in self.ledger["claims"] if c["id"] == cid)
         self._log(user, "corrected a claim", claim=cid, was=old, now=now)
-        return self._spread(cid, old, now, f"{old} was corrected to {now}. {why.strip()}")
+        return self._spread(cid, old, now, f"{old} was corrected to {now}. {why.strip()}", carry)
 
     def withdraw_claim(self, cid, user, why):
         if self.role(user) not in ("brand", "legal"):
@@ -305,8 +308,8 @@ class Studio:
         self._log(user, "withdrew a claim", claim=cid, was=c["value"])
         return self._spread(cid, c["value"], None, f"{label} was withdrawn. {why.strip()}")
 
-    def _spread(self, cid, old, now, text):
-        pulled, live = [], []
+    def _spread(self, cid, old, now, text, carry=False):
+        pulled, live, carried = [], [], []
         for pid in sorted(self.posts):
             p = self.posts[pid]
             said = [u for u in claims.used(p, self.ledger["claims"]) if u["id"] == cid]
@@ -316,9 +319,59 @@ class Studio:
                     live.append(pid)
             elif stale and p["status"] in ("in_review", "approved", "scheduled") and not p.get("sending"):
                 p["comments"].append({"by": "claims", "text": text})
-                self._send_back(p)
-                pulled.append(pid)
-        return {"pulled": pulled, "live": live}
+                if carry and self._carry(p, stale):
+                    carried.append(pid)
+                else:
+                    self._send_back(p)
+                    pulled.append(pid)
+        return dict({"pulled": pulled, "live": live}, **({"carried": carried} if carry else {}))
+
+    def _carry(self, p, stale):
+        c = self._claim(stale[0]["id"])
+        text, alt = p["text"], p["alt"]
+        for u in stale:
+            text = claims.put_number(text, u["value"], claims.spelled(c))
+            alt = claims.put_number(alt, u["value"], claims.spelled(c)) if alt else alt
+        if any(i["severity"] == "block" for i in brand.check(dict(p, text=text, alt=alt), self.kit())):
+            return False
+        p["text"], p["alt"], p["version"] = text, alt, p["version"] + 1
+        p["status"], p["approvals"], p["hold"], p["slot"] = "in_review", {}, p["slot"] or p["hold"], None
+        p["history"].append({"version": p["version"], "text": text, "alt": alt, "by": "claims", "note": f"{stale[0]['value']} corrected to {c['value']}"})
+        del p["history"][1:-50]
+        self._log("claims", "corrected", post=p["id"], version=p["version"])
+        return True
+
+    def impact(self, cid, new):
+        """What a correction would do to every post, worked out by making it and taking it back."""
+        if not any(c["id"] == cid for c in self.ledger["claims"]):
+            raise KeyError(cid)
+        before, was = self.state(), self._claim(cid)["value"]
+        try:
+            r = self.correct_claim(cid, next(u for u in USERS if USERS[u]["role"] == "brand"), new, "preview", carry=True)
+            kit, late, out = self.kit(), self.review_forecast(), []
+            for pid in sorted(self.posts):
+                p, old = self.posts[pid], before["posts"][pid]
+                item = {"id": pid, "status": old["status"], "slot": old["slot"] or old["hold"]}
+                if pid in r["carried"]:
+                    held = p["hold"] and planner.ab(p["hold"])
+                    out.append(dict(item, action="carry", needs=brand.requires(p, kit), diff=versions.diff(old["text"], p["text"]), late=held is not None and late[pid][0] > held))
+                elif pid in r["live"]:
+                    f = next(f for f in self.fixes if f["post"] == pid and f["claim"] == cid and f["status"] == "open")
+                    out.append(dict(item, action="live", reply=self.correction(f)))
+                elif pid in r["pulled"]:
+                    out.append(dict(item, action="back"))
+                elif p["status"] in ("draft", "changes_requested") and any(u["id"] == cid and u["state"] != "current" for u in claims.used(p, kit["claims"])):
+                    out.append(dict(item, action="draft"))
+            return {"claim": cid, "from": was, "to": self._claim(cid)["value"], "posts": out}
+        finally:
+            self.load(before)
+
+    def correction(self, f):
+        """The public note for a live post: what it said and what is right."""
+        said = f"Correction: this post said {f['was']}." if self._claim(f["claim"])["kind"] == "number" else "Correction: this post quotes a statement we have withdrawn."
+        c = self._claim(f["claim"])
+        right = f" The right number is {claims.spelled(c)}." if f["now"] else " We have withdrawn that number." if c["kind"] == "number" else ""
+        return said + right + " " + brand.utm(self.posts[f["post"]]["channel"])
 
     def _claim(self, cid):
         return next(c for c in self.ledger["claims"] if c["id"] == cid)

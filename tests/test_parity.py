@@ -102,6 +102,7 @@ STEPS = [
     ("nora", "submit", "P-05"), ("sam", "approve", "P-05", 99), ("LIVE", "P-01"), ("LIVE", "P-02"), ("sam", "correct_claim", "C2", "1,200", "The full sample"), ("sam", "correct_claim", "C2", "45", "Recount"),
     ("nora", "close_fix", "F1", "edited"), ("sam", "correct_claim", "C2", "40", "It was right"), ("sam", "correct_claim", "C2", "41", "Again"), ("nora", "close_fix", "F2", "taken down"),
     ("sam", "correct_claim", "C2", "42", "And again"), ("sam", "pause", ["x"], "Outage"), ("sam", "pause", ["x", "linkedin"], "Outage"),
+    ("nora", "submit", "P-08"), ("IMPACT", "C4", "30"), ("IMPACT", "C1", "10"), ("IMPACT", "C4", "x"), ("sam", "correct_claim", "C1", "10", "Recount", True), ("sam", "correct_claim", "C4", "1,250", "Recount", True),
 ]
 
 
@@ -121,7 +122,9 @@ def test_the_studio_agrees_step_by_step():
             s.posts[st[1]]["status"] = "published"
         else:
             try:
-                if st[0] == "PLAN":
+                if st[0] == "IMPACT":
+                    res = s.impact(*st[1:])
+                elif st[0] == "PLAN":
                     res = s.make_plan(st[1], st[2], **st[3])
                     try:
                         res = [res, s.apply_plan(st[1], res)]
@@ -142,7 +145,8 @@ for (const st of i.steps) {
   let res = null;
   if (st[0] === 'NOW') s.nowAt = st[1]; else if (st[0] === 'LIVE') s.posts[st[1]].status = 'published';
   else try {
-    if (st[0] === 'PLAN') { res = s.makePlan(st[1], st[2], st[3]); try { res = [res, s.applyPlan(st[1], res)]; } catch (e) { if (!(e instanceof Denied)) throw e; res = [res, e.message]; } }
+    if (st[0] === 'IMPACT') res = s.impact(st[1], st[2]);
+    else if (st[0] === 'PLAN') { res = s.makePlan(st[1], st[2], st[3]); try { res = [res, s.applyPlan(st[1], res)]; } catch (e) { if (!(e instanceof Denied)) throw e; res = [res, e.message]; } }
     else { const [user, op, ...a] = st, f = i.camel[op] || op, r = i.first.includes(op) ? s[f](user, ...a) : s[f](a[0], user, ...a.slice(1)); res = r.issues ? r.issues.map(x => x.rule) : r; }
   } catch (e) { if (!(e instanceof Denied)) throw e; res = e.message.startsWith('no fix') ? 'denied' : 'denied: ' + e.message; }
   out.push([res, s.state()]);

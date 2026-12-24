@@ -173,6 +173,65 @@ def test_a_correction_leaves_links_and_hashtags_alone():
     assert claims.put_number(t, "9", "8") == "8 days. https://a.example/9/x #9 1/9"
 
 
+def week_with_25(svc, clock):
+    """One live post, one scheduled and one draft, all saying 25 jobs."""
+    ids = []
+    for title in ("live", "scheduled", "draft"):
+        ids.append(svc.act("nora", "create", "x", title, f"The 25 most common jobs, {title}." + LINK)["id"])
+    for pid, day in zip(ids[:2], (0, 2)):
+        svc.act("nora", "submit", pid); svc.act("sam", "approve", pid); svc.act("sam", "schedule", pid, day, 12)
+    svc.queue_week("sam")
+    clock[0] = S.slot_ts(0, 12)
+    svc.jobs.run_due()
+    return ids
+
+
+def test_a_correction_can_carry_posts_through_with_their_slots():
+    svc, clock, ads = make()
+    live, sched, draft = week_with_25(svc, clock)
+    c, before = cid(svc, "25"), svc.studio.state()
+    plan = {x["id"]: x for x in svc.studio.impact(c, "30")["posts"]}
+    assert svc.studio.state() == before  # looking changes nothing
+    assert [plan[p]["action"] for p in (live, sched, draft)] == ["live", "carry", "draft"]
+    assert "said 25. The right number is 30." in plan[live]["reply"]
+    r = svc.act("sam", "correct_claim", c, "30", "Five more made the list", carry=True)
+    assert sched in r["carried"] and live in r["live"] and r["pulled"] == []
+    p = svc.studio.posts[sched]
+    assert (p["status"], p["approvals"], p["hold"], p["slot"]) == ("in_review", {}, [2, 12], None)
+    assert p["text"].startswith("The 30 most") and "".join(t for op, t in plan[sched]["diff"] if op != "-") == p["text"]
+    clock[0] = S.slot_ts(1, 10)
+    svc.act("sam", "approve", sched)
+    clock[0] = S.slot_ts(2, 12)
+    svc.jobs.run_due()
+    assert ads["X"].live == [f"{live}-v1", f"{sched}-v2"]  # the new text, in the old slot, once
+
+
+def test_a_post_with_another_problem_goes_to_the_writer_instead():
+    svc, _, _ = make()
+    x = svc.act("nora", "create", "x", "Jobs", "The 25 most common jobs." + LINK)["id"]
+    svc.act("nora", "submit", x); svc.act("sam", "approve", x)
+    with svc.change() as st:
+        st.banned.append("common jobs")
+    assert [(p["id"], p["action"]) for p in svc.studio.impact(cid(svc, "25"), "30")["posts"] if p["id"] == x] == [(x, "back")]
+    assert svc.act("sam", "correct_claim", cid(svc, "25"), "30", "Recount", carry=True)["pulled"] == [x]
+
+
+def test_only_brand_and_legal_correct_and_the_api_shows_the_impact():
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from cadence.api import make_app
+    svc, _, _ = make()
+    ready(svc, "P-04")
+    api, c = TestClient(make_app(svc, dev=True)), cid(svc, "25")
+    r = api.get(f"/api/claims/{c}/impact", params={"value": "30"}, headers={"X-User": "nora"})
+    assert r.status_code == 200 and r.json()["to"] == "30"
+    assert api.get(f"/api/claims/{c}/impact", params={"value": "lots"}, headers={"X-User": "nora"}).status_code == 409
+    assert api.get("/api/claims/C99/impact", params={"value": "3"}, headers={"X-User": "nora"}).status_code == 404
+    assert api.post(f"/api/claims/{c}/correct", json={"value": "30", "why": "Recount", "carry": True}, headers={"X-User": "nora"}).status_code == 409
+    assert "carried" in api.post(f"/api/claims/{c}/correct", json={"value": "30", "why": "Recount", "carry": True}, headers={"X-User": "sam"}).json()
+
+
 # ---------------------------------------------------------------- text
 
 def test_x_counts_links_as_23_and_wide_characters_as_two():

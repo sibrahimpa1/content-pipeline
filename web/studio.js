@@ -144,7 +144,7 @@
 
   // ---------- claims ----------
   P.claim = function (cid) { return this.ledger.claims.filter(function (c) { return c.id === cid; })[0] || deny("no claim " + cid); };
-  P.correctClaim = function (cid, user, value, why) {
+  P.correctClaim = function (cid, user, value, why, carry) {
     var r = this.role(user);
     if (r !== "brand" && r !== "legal") deny("brand or legal corrects claims");
     if (!why.trim()) deny("say why the claim changes");
@@ -152,7 +152,7 @@
     try { this.ledger = Brand.correct(this.ledger, cid, value, user, why.trim()); } catch (e) { deny(e.message); }
     var now = this.claim(cid).value;
     this._log(user, "corrected a claim", { claim: cid, was: old, now: now });
-    return this._spread(cid, old, now, old + " was corrected to " + now + ". " + why.trim());
+    return this._spread(cid, old, now, old + " was corrected to " + now + ". " + why.trim(), carry);
   };
   P.withdrawClaim = function (cid, user, why) {
     var r = this.role(user);
@@ -163,14 +163,44 @@
     this._log(user, "withdrew a claim", { claim: cid, was: c.value });
     return this._spread(cid, c.value, null, (c.kind === "number" ? c.value : "The quote from " + (c.speaker || "the article")) + " was withdrawn. " + why.trim());
   };
-  P._spread = function (cid, old, now, text) {
-    var s = this, pulled = [], live = [];
+  P._spread = function (cid, old, now, text, carry) {
+    var s = this, pulled = [], live = [], carried = [];
     this.ids().forEach(function (pid) {
       var p = s.posts[pid], said = Brand.used(p, s.ledger.claims).filter(function (u) { return u.id === cid; }), stale = said.filter(function (u) { return u.state !== "current"; });
       if (p.status === "published" && said.length) { if (s._liveFix(pid, cid, stale.length ? (s.claim(cid).kind === "number" ? stale[0].value : old) : now, now)) live.push(pid); }
-      else if (stale.length && ["in_review", "approved", "scheduled"].indexOf(p.status) >= 0 && !p.sending) { p.comments.push({ by: "claims", text: text }); s._sendBack(p); pulled.push(pid); }
+      else if (stale.length && ["in_review", "approved", "scheduled"].indexOf(p.status) >= 0 && !p.sending) { p.comments.push({ by: "claims", text: text }); if (carry && s._carry(p, stale)) carried.push(pid); else { s._sendBack(p); pulled.push(pid); } }
     });
-    return { pulled: pulled, live: live };
+    return carry ? { pulled: pulled, live: live, carried: carried } : { pulled: pulled, live: live };
+  };
+  P._carry = function (p, stale) { // the new number as a new version, back in review with its slot held
+    var c = this.claim(stale[0].id), text = p.text, alt = p.alt;
+    stale.forEach(function (u) { text = Brand.putNumber(text, u.value, Brand.spelled(c)); if (alt) alt = Brand.putNumber(alt, u.value, Brand.spelled(c)); });
+    if (this.B().check(Object.assign({}, p, { text: text, alt: alt })).some(function (i) { return i.severity === "block"; })) return false;
+    p.text = text; p.alt = alt; p.version++;
+    p.status = "in_review"; p.approvals = {}; p.hold = p.slot || p.hold; p.slot = null;
+    p.history.push({ version: p.version, text: text, alt: alt, by: "claims", note: stale[0].value + " corrected to " + c.value });
+    if (p.history.length > 51) p.history.splice(1, p.history.length - 51);
+    this._log("claims", "corrected", { post: p.id, version: p.version });
+    return true;
+  };
+  P.impact = function (cid, value) { // what a correction would do, worked out by making it and taking it back
+    var s = this, before = this.state(), was = this.claim(cid).value, lead = Object.keys(this.users).filter(function (u) { return s.users[u].role === "brand"; })[0];
+    try {
+      var r = this.correctClaim(cid, lead, value, "preview", true), late = this.reviewForecast(), out = [];
+      this.ids().forEach(function (pid) {
+        var p = s.posts[pid], old = before.posts[pid], item = { id: pid, status: old.status, slot: old.slot || old.hold };
+        if (r.carried.indexOf(pid) >= 0) out.push(Object.assign(item, { action: "carry", needs: s.B().requires(p), diff: Brand.diff(old.text, p.text), late: !!p.hold && late[pid][0] > Planner.ab(p.hold) }));
+        else if (r.live.indexOf(pid) >= 0) out.push(Object.assign(item, { action: "live", reply: s.correction(s.fixes.filter(function (f) { return f.post === pid && f.claim === cid && f.status === "open"; })[0]) }));
+        else if (r.pulled.indexOf(pid) >= 0) out.push(Object.assign(item, { action: "back" }));
+        else if ((p.status === "draft" || p.status === "changes_requested") && Brand.used(p, s.ledger.claims).some(function (u) { return u.id === cid && u.state !== "current"; })) out.push(Object.assign(item, { action: "draft" }));
+      });
+      return { claim: cid, from: was, to: this.claim(cid).value, posts: out };
+    } finally { this.load(before); }
+  };
+  P.correction = function (f) { // the public note for a live post
+    var c = this.claim(f.claim), num = c.kind === "number";
+    return (num ? "Correction: this post said " + f.was + "." : "Correction: this post quotes a statement we have withdrawn.") + (f.now ? " The right number is " + Brand.spelled(c) + "." : num ? " We have withdrawn that number." : "") +
+      " " + this.d.url + "?utm_source=" + this.post(f.post).channel + "&utm_medium=social&utm_campaign=" + this.d.campaign;
   };
   P._liveFix = function (pid, cid, says, now) { // at most one open fix per published post and claim
     var mine = this.fixes.filter(function (f) { return f.post === pid; });

@@ -81,6 +81,10 @@ var ON = {
   accept: function (b) { var x = openProposals().filter(function (p) { return p.post === b.dataset.accept; })[0]; act(title(x.post) + " moved to " + when(PL.ab(x.to)), function () { st.schedule(x.post, S.as, x.to[0], x.to[1]); x.status = "accepted"; }); },
   decline: function (b) { var x = openProposals().filter(function (p) { return p.post === b.dataset.decline; })[0]; act("Kept at " + when(PL.ab(x.from)), function () { x.status = "declined"; }); },
   unban: function (b) { act("“" + b.dataset.unban + "” is allowed again", function () { st.banned = st.banned.filter(function (w) { return w !== b.dataset.unban; }); st._log(S.as, "allowed a word", { word: b.dataset.unban }); }); },
+  copyfix: function (b) {
+    var t = st.correction(st.fixes.filter(function (f) { return f.id === b.dataset.copyfix; })[0]), file = function () { save("cadence-correction.txt", "text/plain", t); toast("Correction saved as a file"); };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(function () { toast("Correction copied"); }, file); else file();
+  },
   shift: function (b) {
     var by = +b.dataset.shift;
     if (!S.plan) return openPlan("shift", { posts: S.sel.slice(), hours: by, snap: false });
@@ -121,7 +125,7 @@ document.addEventListener("submit", function (e) {
   if (k === "changes") { act("Sent back to Nora", function () { return st.requestChanges(f.dataset.id, S.as, v.get("note")); }); }
   if (k === "claim") {
     var correct = e.submitter && e.submitter.value === "correct";
-    act(function (r) { return (correct ? "Corrected" : "Withdrawn") + ". " + n(r.pulled.length, "post") + " went back, " + n(r.live.length, "published post needs", "published posts need") + " a fix"; }, function () { return correct ? st.correctClaim(f.dataset.id, S.as, v.get("value"), v.get("why")) : st.withdrawClaim(f.dataset.id, S.as, v.get("why")); });
+    act(function (r) { return (correct ? "Corrected" : "Withdrawn") + ". " + (r.carried && r.carried.length ? n(r.carried.length, "post") + " fixed and back in review, " : "") + (r.pulled.length || !(r.carried && r.carried.length) ? n(r.pulled.length, "post") + " went back, " : "") + n(r.live.length, "published post needs", "published posts need") + " a fix"; }, function () { return correct ? st.correctClaim(f.dataset.id, S.as, v.get("value"), v.get("why"), true) : st.withdrawClaim(f.dataset.id, S.as, v.get("why")); });
   }
   if (k === "ban") {
     var w = v.get("word").trim().toLowerCase().replace(/\s+/g, " "), hit = (banHits(w) || []).filter(function (p) { return ["in_review", "approved", "scheduled"].indexOf(p.status) >= 0; });
@@ -135,6 +139,7 @@ document.addEventListener("submit", function (e) {
 });
 document.addEventListener("input", function (e) {
   if (e.target.id === "tx" || e.target.id === "alt") live();
+  if (e.target.name === "value" && $("#impact")) { var f = e.target.form, c = st.ledger.claims.filter(function (x) { return x.id === f.dataset.id; })[0]; $("#impact").innerHTML = impactHtml(c, e.target.value).s; }
   if (e.target.id === "find") { S.find = e.target.value; filterBoard(); }
   if (e.target.id === "ban") { var h = banHits(e.target.value); $("#ban-hit").textContent = h ? (h.length ? "Used in " + names(h.map(function (p) { return p.angle; })) : "Not used in any post") : ""; }
 });

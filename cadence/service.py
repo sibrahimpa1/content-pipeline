@@ -156,9 +156,10 @@ class Service:
                 self.audit.record(user, verb, f"post:{out['id']}" if action == "create" else target, self._what(action, args, kw), role)
                 if self.s.setting("week_queued"):  # from then on a post that gets a slot, or moves, goes out without another press
                     self._queue("system", revive=False)  # but not one whose sending somebody dropped
-                if action in ("correct_claim", "withdraw_claim") and (out["pulled"] or out["live"]):
+                if action in ("correct_claim", "withdraw_claim") and (out["pulled"] or out["live"] or out.get("carried")):
                     ch = st.ledger["changes"]
-                    self.notify(f"{args[0]} changed: {', '.join(out['pulled']) or 'nothing'} went back to the writer, {', '.join(out['live']) or 'nothing'} is already live.", f"notify:claim:{args[0]}:{len(ch)}")
+                    self.notify(f"{args[0]} changed: {', '.join(out['pulled']) or 'nothing'} went back to the writer, "
+                                + (f"{', '.join(out['carried'])} got the new number and needs approval again, " if out.get("carried") else "") + f"{', '.join(out['live']) or 'nothing'} is already live.", f"notify:claim:{args[0]}:{len(ch)}")
                 if action == "pause":
                     self.notify(f"{USERS[user]['name']} paused sending on {', '.join(CHANNEL[c] for c in out['channels'])}: {out['why']}", f"notify:pause:{out['id']}")
                 return out
@@ -172,7 +173,7 @@ class Service:
         if action in ("submit", "approve", "edit", "fix"):
             return {"version": self.studio.posts[args[0]]["version"]}
         if action == "correct_claim":
-            return {"to": args[1], "why": args[2]}
+            return dict({"to": args[1], "why": args[2]}, **({"carry": True} if kw.get("carry") else {}))
         if action == "pause":
             return {"channels": list(args[0]), "why": args[1]}
         return {"note": args[1]} if action in ("request_changes", "withdraw_claim", "close_fix") else {}

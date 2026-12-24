@@ -133,18 +133,36 @@ function claimsPage() {
     return c.channels ? badge("", names(c.channels.map(function (x) { return CH[x]; })) + " only") : "";
   }
   return H`<header class="head"><div class="grow"><h1>Claims</h1><p>${n(L.claims.length, "claim")} from the article</p></div></header>${open.map(function (f) {
-      return H`<div class="card note"><span class="tileic bad">${icon("warn")}</span><span class="grow"><b>${title(f.post)}</b><small>Live with ${f.was}${f.now ? ", now " + f.now : ", now withdrawn"}</small></span>${window.CadenceStudio.HOW.map(function (h) { return H`<button type="button" class="b sm" data-how="${h}" data-id="${f.id}">${h.charAt(0).toUpperCase() + h.slice(1)}</button>`; })}</div>`; })}
+      return H`<div class="card note"><span class="tileic bad">${icon("warn")}</span><span class="grow"><b>${title(f.post)}</b><small>Live with ${f.was}${f.now ? ", now " + f.now : ", now withdrawn"}</small></span><button type="button" class="b sm" data-copyfix="${f.id}">${icon("copy")}Copy correction</button>${window.CadenceStudio.HOW.map(function (h) { return H`<button type="button" class="b sm" data-how="${h}" data-id="${f.id}">${h.charAt(0).toUpperCase() + h.slice(1)}</button>`; })}</div>`; })}
 <div class="ledger"><div class="lcol"><section class="card flush"><div class="card-head">${chip("source", "Claims")}</div><ul class="cr">${L.claims.map(function (c) {
     var u = usersOf(c), on = sel && sel.id === c.id;
     return H`<li><a href="#source/${on ? "" : c.id}" aria-current="${on ? "true" : "false"}"><b class="val ${c.status}">${c.kind === "quote" ? icon("source") : c.value}</b><span class="tx"><b>${c.kind === "quote" ? c.speaker : c.units.map(function (x) { return x + "s"; }).join(", ") || "Number"}</b><small>${c.was.length ? "Was " + c.was.join(", ") : c.sentence}</small></span>${limit(c)}<span class="coins">${u.length ? H`${ORDER.map(function (ch) { return u.some(function (v) { return v.channel === ch; }) ? glyph(ch, "xs") : ""; })}<em>${n(u.length, "post")}</em>` : H`<em>Unused</em>`}</span></a></li>`; })}</ul></section>
 <section class="card flush"><div class="card-head">${chip("target", "Key points")}</div><ul class="cov">${L.key_points.map(function (k) { return H`<li><span>${k.text}</span>${cov[k.id].length ? H`<span class="coins">${ORDER.map(function (ch) { var x = cov[k.id].filter(function (v) { return v.channel === ch; }); return x.length ? H`<span title="${names(x.map(function (v) { return v.angle; }))}">${glyph(ch)}<em>${x.length}</em></span>` : ""; })}</span>` : role() === "writer" && D.suggestions[k.id] ? H`<button type="button" class="b sm" data-suggest="${k.id}">${icon("sparkles")}Draft a post</button>` : badge("bad", "No post")}</li>`; })}</ul></section></div>
 <div class="lcol">${sel ? claimDetail(sel, usersOf(sel), may) : ""}<article class="card art"><div class="card-head">${chip("article", "Article")}</div><h2>${para(L.source.title, "title")}</h2><p class="muted">${L.source.author}</p>${L.source.paragraphs.map(function (t, i) { return H`<p>${para(t, i)}</p>`; })}</article></div></div>`;
 }
+function snip(diff) { // the changed words with a little around them
+  return diff.map(function (d, i) {
+    var t = d[1].replace(/https?:\/\/\S+/g, "…"), w = t.split(/(\s+)/), first = i === 0, last = i === diff.length - 1;
+    if (d[0] === "-") return H`<del>${t}</del>`;
+    if (d[0] === "+") return H`<ins>${t}</ins>`;
+    if (w.length <= 15) return t;
+    return first ? "… " + w.slice(-11).join("").trimStart() : last ? w.slice(0, 13).join("").trimEnd() + " …" : w.slice(0, 7).join("") + " … " + w.slice(-7).join("");
+  });
+}
+function impactHtml(c, value) { // what the correction does to every post, before anyone presses the button
+  var u = usersOf(c), flight = u.filter(function (v) { return ["in_review", "approved", "scheduled"].indexOf(v.status) >= 0; }).length, out = u.filter(function (v) { return v.status === "published"; }).length, r;
+  if (!value.trim()) return H`<p class="small">${flight ? n(flight, "post") + " in flight" : "No post in flight uses it"}${out ? ", " + n(out, "post") + " live" : ""}.</p>`;
+  try { r = st.impact(c.id, value); } catch (e) { if (!(e instanceof Denied)) throw e; return H`<p class="small bad">${sentence(e.message)}</p>`; }
+  if (!r.posts.length) return H`<p class="small">No post uses it.</p>`;
+  var KIND = { carry: ["good", "Fixed, back in review"], back: ["warn", "To Nora"], live: ["bad", "Live"], draft: ["", "Draft"] };
+  return H`<ul class="imp">${["carry", "back", "live", "draft"].map(function (k) { return r.posts.filter(function (x) { return x.action === k; }).map(function (x) {
+    var p = st.posts[x.id];
+    return H`<li class="${k}">${glyph(p.channel)}<div><p class="it"><b>${p.angle}</b>${badge(KIND[k][0], KIND[k][1])}</p>${k === "carry" ? H`<p class="sn">${snip(x.diff)}</p><p class="im2">${x.slot ? H`<span>${icon("lock")}${when(PL.ab(x.slot))} held</span>` : ""}<span>${names(x.needs.map(function (q) { return ROLE[q]; }))} to approve</span>${x.late ? H`<span class="bad">Review may miss the slot</span>` : ""}</p>` : k === "live" ? H`<p class="sn">${clean(x.reply)}</p>` : k === "back" ? H`<p class="sn">Has another problem to fix first</p>` : ""}</div></li>`; }); })}</ul>`;
+}
 function claimDetail(c, u, may) {
-  var back = u.filter(function (v) { return ["in_review", "approved", "scheduled"].indexOf(v.status) >= 0; }), out = u.filter(function (v) { return v.status === "published"; });
   var change = st.ledger.changes.filter(function (x) { return x.claim === c.id; }).slice(-1)[0];
   return H`<section class="card cdet" aria-label="Claim"><div class="card-head"><b class="val ${c.status}">${c.kind === "quote" ? icon("source") : c.value}</b><h2 class="grow">${c.kind === "quote" ? c.speaker : c.units.map(function (x) { return x + "s"; }).join(", ") || "Number"}</h2><a class="b icon sm" href="#source" aria-label="Close">${icon("close")}</a></div><blockquote>${c.sentence}</blockquote>${change ? H`<p class="small">${first(change.by)}: ${change.why}</p>` : ""}${u.length ? H`<div class="pls">${u.map(postLink)}</div>` : ""}${
-    c.status !== "current" ? "" : may ? H`<form data-form="claim" data-id="${c.id}"><div class="two">${c.kind === "number" ? H`<label class="fl">Correct value<input name="value" inputmode="decimal" placeholder="${c.value}" autocomplete="off" maxlength="12"></label>` : ""}<label class="fl grow">Reason<input name="why" maxlength="300" autocomplete="off"></label></div><p class="small">${back.length ? n(back.length, "post goes", "posts go") + " back to Nora" : "No post in flight uses it"}${out.length ? ", " + n(out.length, "published post needs", "published posts need") + " a fix" : ""}.</p><div class="pa">${c.kind === "number" ? H`<button class="b hot" name="do" value="correct">Correct</button>` : ""}<button class="b" name="do" value="withdraw">Withdraw</button></div></form>` : H`<p class="small">Sam or Priya can correct or withdraw it.</p>`}</section>`;
+    c.status !== "current" ? "" : may ? H`<form data-form="claim" data-id="${c.id}"><div class="two">${c.kind === "number" ? H`<label class="fl">Correct value<input name="value" inputmode="decimal" placeholder="${c.value}" autocomplete="off" maxlength="12"></label>` : ""}<label class="fl grow">Reason<input name="why" maxlength="300" autocomplete="off"></label></div><div id="impact" aria-live="polite">${impactHtml(c, "")}</div><div class="pa">${c.kind === "number" ? H`<button class="b hot" name="do" value="correct">Correct everywhere</button>` : ""}<button class="b" name="do" value="withdraw">Withdraw</button></div></form>` : H`<p class="small">Sam or Priya can correct or withdraw it.</p>`}</section>`;
 }
 
 // ---------- brand kit ----------

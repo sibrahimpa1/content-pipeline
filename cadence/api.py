@@ -10,9 +10,9 @@ local use only. A worker thread runs due jobs; stop the server and it finishes t
     GET  /healthz, /readyz                       alive; database and worker fine
     GET  /api/posts                              every post with its checks, approvals and slot
     POST /api/posts {channel, angle, text}       a new post (writer)
-    PUT  /api/posts/{id} {text, alt}             edit (writer)
+    PUT  /api/posts/{id} {text, alt, version}    edit (writer); refused if version is no longer the current one
     POST /api/posts/{id}/restore {version}; GET /api/posts/{id}/diff?a=1&b=3
-    POST /api/posts/{id}/submit|approve          the review flow (roles from the studio)
+    POST /api/posts/{id}/submit|approve          the review flow; approve takes the {version} that was read
     POST /api/posts/{id}/changes {note}
     POST /api/posts/{id}/schedule {day, hour}    within the calendar rules
     POST /api/posts/{id}/hold {day, hour}        keep a slot for a post still in review
@@ -20,7 +20,8 @@ local use only. A worker thread runs due jobs; stop the server and it finishes t
     POST /api/plans {kind, ...}                  preview a plan, a shift or a resume; nothing moves
     POST /api/plans/{id}/apply {only}, /undo     all or none
     POST /api/pauses {channels, why}; POST /api/pauses/{id}/resume {plan, only}
-    GET  /api/claims; POST /api/claims/{id}/correct {value, why}, /withdraw {why}
+    GET  /api/claims; POST /api/claims/{id}/correct {value, why, carry}, /withdraw {why}
+    GET  /api/claims/{id}/impact?value=30        what that correction would do to every post; nothing changes
     POST /api/live-fixes/{id} {how}              close a published post that stated a corrected claim
     POST /api/week/queue                         queue a publish job per scheduled post, held to its slot
     POST /api/brand/banned {word, why}           ban a word; every post in flight is rechecked
@@ -109,6 +110,7 @@ if FastAPI:
     class Correct(BaseModel):
         value: str = Field(min_length=1, max_length=20)
         why: str = Field(min_length=1, max_length=300)
+        carry: bool = False  # put the new number into the posts in flight and keep their slots
 
     class Why(BaseModel):
         why: str = Field(min_length=1, max_length=300)
@@ -283,12 +285,17 @@ def make_app(svc, tokens=None, dev=False, worker=None):
     @app.get("/api/claims")
     def claims(user: str = Depends(caller)):
         with svc.look() as st:
-            return {"claims": st.ledger["claims"], "changes": st.ledger["changes"], "live_fixes": st.fixes,
+            return {"claims": st.ledger["claims"], "changes": st.ledger["changes"], "live_fixes": [dict(f, correction=st.correction(f)) for f in st.fixes],
                     "used_by": {c["id"]: [p for p in sorted(st.posts) if any(u["id"] == c["id"] for u in st.view(p)["claims"])] for c in st.ledger["claims"]}}
+
+    @app.get("/api/claims/{cid}/impact")
+    def impact(cid: str, value: str, user: str = Depends(caller)):
+        with svc.look() as st:
+            return st.impact(cid, value[:20])
 
     @app.post("/api/claims/{cid}/correct")
     def correct(cid: str, body: Correct, user: str = Depends(caller)):
-        return svc.act(user, "correct_claim", cid, body.value, body.why)
+        return svc.act(user, "correct_claim", cid, body.value, body.why, **({"carry": True} if body.carry else {}))
 
     @app.post("/api/claims/{cid}/withdraw")
     def withdraw(cid: str, body: Why, user: str = Depends(caller)):
