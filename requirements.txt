@@ -1,7 +1,4 @@
-# The studio uses only the standard library; tests need Node.js 18+ for the parity check.
-pytest>=7
-# The service API (cadence/api.py)
-fastapi<0.130
-httpx<0.29
-uvicorn<0.40
-# Live drafting: anthropic>=1,<2
+# The studio uses only the standard library; the tests need Node.js 18+ for the parity checks.
+-r requirements-service.txt
+pytest>=7,<9
+httpx>=0.27,<0.29

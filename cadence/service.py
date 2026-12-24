@@ -19,7 +19,9 @@ roles and a hash-chained audit log.
 from __future__ import annotations
 
 import calendar
+import contextlib
 import logging
+import math
 import time
 
 from . import brand
@@ -38,9 +40,10 @@ USERS = {"nora": {"name": "Nora Lind", "role": "Writer"}, "sam": {"name": "Sam O
 PERMISSIONS = {
     "week.queue": ["Writer", "Brand lead"], "brand.edit": ["Brand lead"], "proposal.decide": ["Brand lead"],
     "report.send": ["Brand lead", "Admin"], "channel.reconnect": ["Admin"], "errors.manage": ["Admin"],
-    "settings.edit": ["Admin"], "read": ["Writer", "Brand lead", "Legal", "Admin"],
+    "settings.edit": ["Admin"], "read": ["Writer", "Brand lead", "Legal", "Admin"], "admin.read": ["Admin"],
 }
-DEFAULT_SETTINGS = {"metrics_after_hours": 24, "move_threshold": 1.15, "report_channel": "#marketing", "report_email": "marketing@fieldnote.example"}
+LIMITS = {"metrics_after_hours": (1, 168), "move_threshold": (1.0, 5.0), "max_late_hours": (0.25, 48)}  # number settings and their ranges
+DEFAULT_SETTINGS = {"max_late_hours": 2, "metrics_after_hours": 24, "move_threshold": 1.15, "report_channel": "#marketing", "report_email": "marketing@fieldnote.example"}
 ENV = {"LinkedIn": ["LINKEDIN_ORG_ID", "BUFFER_ACCESS_TOKEN"], "Instagram": ["INSTAGRAM_BUSINESS_ID", "BUFFER_ACCESS_TOKEN"],
        "X": ["X_API_KEY"], "Slack": ["SLACK_WEBHOOK_URL"], "Email": ["SMTP_URL"], "Claude": ["ANTHROPIC_API_KEY"]}
 CHANNEL = {"linkedin": "LinkedIn", "instagram": "Instagram", "x": "X"}
@@ -68,7 +71,6 @@ def peak_of(channel, day, hour):
     best, idx = 0, 0
     for i, (days, h, w) in enumerate(PEAKS[channel]):
         if day in days:
-            import math
             v = w * math.exp(-((hour - h) ** 2) / 2.2)
             if v > best:
                 best, idx = v, i
@@ -82,6 +84,9 @@ class Service:
         self.jobs = Jobs(self.s, self.audit, base_delay=60)
         self.roles = Roles(USERS, PERMISSIONS)
         self.studio = studio or Studio()
+        self.studio.now = self.slot_now
+        self._rev = 0
+        self._sync()
         self.adapters = adapters or {k: Mock(k) for k in ENV}
         for k, v in DEFAULT_SETTINGS.items():
             if self.s.setting(k) is None:
@@ -101,6 +106,65 @@ class Service:
             self.audit.record(user, "refused", perm, {"why": str(e)}, USERS.get(user, {}).get("role"))
             raise
 
+    # ---------------------------------------------------------------- state
+    def slot_now(self):
+        """The current time as a (day, hour) of the campaign week; hours are fractional."""
+        s = self.now() - T0
+        return int(s // 86400), (s % 86400) / 3600
+
+    def _sync(self):
+        """Pick up what another process (or an earlier run) saved."""
+        saved = self.s.get("studio", "state")
+        if saved and saved["_version"] != self._rev:
+            self.studio.load(saved)
+            self._rev = saved["_version"]
+
+    @contextlib.contextmanager
+    def look(self):
+        """The studio for reading, up to date with what other processes saved."""
+        with self.s.lock:
+            self._sync()
+            yield self.studio
+
+    @contextlib.contextmanager
+    def change(self):
+        """One change to the studio: posts, jobs and audit entries are saved together or not at all."""
+        with self.s.tx():
+            self._sync()
+            before, rev = self.studio.state(), self._rev
+            try:
+                yield self.studio
+                self._rev = self.s.put("studio", "state", self.studio.state())
+            except BaseException:
+                self.studio.load(before)
+                self._rev = rev
+                raise
+
+    ACTIONS = ("edit", "fix", "submit", "approve", "request_changes", "suggest", "schedule", "auto_schedule")
+
+    def act(self, user, action, *args, **kw):
+        """A studio action by a person: saved, and in the audit log whether it worked or was refused."""
+        if action not in self.ACTIONS:
+            raise KeyError(action)
+        role = USERS.get(user, {}).get("role")
+        first = [user] if action == "auto_schedule" else [args[0], user]
+        target = "campaign:first-week" if action == "auto_schedule" else f"post:{args[0]}"
+        try:
+            with self.change() as st:
+                out = getattr(st, action)(*first, *args[1:], **kw)
+                self.audit.record(user, f"post.{action}", target, self._what(action, args, kw), role)
+                return out
+        except Denied as e:
+            self.audit.record(user, "refused", f"post.{action}", {"post": args[0] if args else None, "why": str(e)}, role)
+            raise
+
+    def _what(self, action, args, kw):
+        if action == "schedule":
+            return {"slot": list(args[1:3])}
+        if action in ("submit", "approve", "edit", "fix"):
+            return {"version": self.studio.posts[args[0]]["version"]}
+        return {"note": args[1]} if action == "request_changes" else {}
+
     def notify(self, text, key, via="Slack", to=None):
         self.jobs.enqueue("notify", {"text": text, "via": via, "to": to}, key=key)
 
@@ -112,57 +176,77 @@ class Service:
         """Queue a publish job for every scheduled post, held until its slot. Safe to press twice."""
         self._require(user, "week.queue")
         out = {"queued": [], "already": []}
-        for p in sorted(self.studio.posts.values(), key=lambda p: p["id"]):
-            if p["status"] != "scheduled":
-                continue
-            d, h = p["slot"]
-            r = self.jobs.enqueue("post.publish", {"post": p["id"], "version": p["version"], "slot": [d, h]},
-                                  key=f"publish:{p['id']}-v{p['version']}@{d}-{h}", delay=max(0.0, slot_ts(d, h) - self.now()))
-            out["already" if r["duplicate"] else "queued"].append(p["id"])
-        if out["queued"]:
-            self.audit.record(user, "week.queued", "campaign:first-week", {"posts": out["queued"]}, USERS[user]["role"])
+        with self.change():
+            for p in sorted(self.studio.posts.values(), key=lambda p: p["id"]):
+                if p["status"] != "scheduled":
+                    continue
+                d, h = p["slot"]
+                r = self.jobs.enqueue("post.publish", {"post": p["id"], "version": p["version"], "slot": [d, h]},
+                                      key=f"publish:{p['id']}-v{p['version']}@{d}-{h}", delay=max(0.0, slot_ts(d, h) - self.now()))
+                out["already" if r["duplicate"] else "queued"].append(p["id"])
+            if out["queued"]:
+                self.audit.record(user, "week.queued", "campaign:first-week", {"posts": out["queued"]}, USERS[user]["role"])
         return out
 
+    def _why_not(self, p, slot):
+        """Why a post that is due may not go out after all, and the status it goes back to."""
+        if not all(r in p["approvals"] and p["approvals"][r]["version"] == p["version"] for r in brand.requires(p, self.studio.kit())):
+            return "its approvals don't match the current version", "changes_requested"
+        if any(i["severity"] == "block" for i in brand.check(p, self.studio.kit())):
+            return "it breaks a brand rule added after it was approved", "changes_requested"
+        late = (self.now() - slot_ts(*slot)) / 3600
+        if late > self.s.setting("max_late_hours"):  # after an outage, don't fire a day of posts at once
+            return f"its slot passed {late:.0f} hours ago", "approved"
+        return None, None
+
     def _publish(self, pl, job):
-        p = self.studio.posts[pl["post"]]
-        if p["status"] != "scheduled" or p["version"] != pl["version"] or p["slot"] != pl["slot"]:
-            return {"skipped": "superseded: the post changed or moved after this job was queued"}
-        need = brand.requires(p)
-        why = None
-        if not all(r in p["approvals"] and p["approvals"][r]["version"] == p["version"] for r in need):
-            why = "its approvals don't match the current version"
-        elif any(i["severity"] == "block" for i in brand.check(p)):
-            why = "it breaks a brand rule added after it was approved"
-        if why:
-            p["status"], p["slot"] = "changes_requested", None
-            p["comments"].append({"by": "publisher", "text": f"Held at send time: {why}."})
-            self.studio._log("publisher", "held", post=p["id"], why=why)
-            self.audit.record("publisher", "post.held", f"post:{p['id']}", {"why": why})
-            self.notify(f"{p['id']} was held at send time: {why}.", f"notify:held:{p['id']}-v{p['version']}")
-            return {"held": why}
-        key = f"{p['id']}-v{p['version']}"
-        parts = self.studio.view(p["id"]).get("thread") or [p["text"]]
+        """Three steps, so a crash between any two can't post twice or lose the post: write down that the
+        post is being sent, call the channel outside the transaction, record the outcome. A repeat run that
+        finds the first note asks the channel whether the post arrived before sending it again."""
+        with self.change() as st:
+            p = st.posts.get(pl["post"])
+            if not p or p["status"] != "scheduled" or p["version"] != pl["version"] or p["slot"] != pl["slot"]:
+                return {"skipped": "superseded: the post changed or moved after this job was queued"}
+            unsure = bool(p.get("sending"))
+            why, back = (None, None) if unsure else self._why_not(p, pl["slot"])
+            if why:
+                p["status"], p["slot"] = back, None
+                p["comments"].append({"by": "publisher", "text": f"Held at send time: {why}."})
+                st._log("publisher", "held", post=p["id"], why=why)
+                self.audit.record("publisher", "post.held", f"post:{p['id']}", {"why": why})
+                self.notify(f"{p['id']} was held at send time: {why}.", f"notify:held:{p['id']}-v{p['version']}@{pl['slot'][0]}-{pl['slot'][1]}")
+                return {"held": why}
+            key = p["sending"] = f"{p['id']}-v{p['version']}"
+            channel, parts = p["channel"], st.view(p["id"]).get("thread") or [p["text"]]
+        api = self.adapters[CHANNEL[channel]]
         try:
-            self.adapters[CHANNEL[p["channel"]]].call("publish", post=p["id"], idempotency_key=key, parts=len(parts))
-        except ChannelError as e:
-            self.studio.outbox.append({"idempotency_key": key, "post": p["id"], "status": f"error {e.status}", "attempt": job["attempts"], "at": self.now()})
+            if not (unsure and api.call("lookup", idempotency_key=key).get("found")):
+                api.call("publish", post=pl["post"], idempotency_key=key, parts=len(parts))
+        except ChannelError as e:  # the channel answered: nothing was posted
+            with self.change() as st:
+                st.posts[pl["post"]].pop("sending", None)
+                st.outbox.append({"idempotency_key": key, "post": pl["post"], "status": f"error {e.status}", "attempt": job["attempts"], "at": self.now()})
             if e.status in (401, 403):
-                raise Permanent(f"{CHANNEL[p['channel']]} {e}")
-            raise ConnectionError(f"{CHANNEL[p['channel']]} {e}")
-        self.studio.outbox.append({"idempotency_key": key, "post": p["id"], "status": "sent", "attempt": job["attempts"], "at": self.now(),
-                                   "channel": p["channel"], "parts": parts})
-        p["status"] = "published"
-        self.studio._log("publisher", "published", post=p["id"], attempts=job["attempts"])
-        self.audit.record("publisher", "post.published", f"post:{p['id']}", {"key": key, "attempt": job["attempts"]})
-        log.info("post published", extra={"ctx": {"post": p["id"], "channel": p["channel"], "attempt": job["attempts"]}})
-        d, h = pl["slot"]
-        self.s.put("sent", p["id"], {"post": p["id"], "channel": p["channel"], "slot": [d, h], "due": slot_ts(d, h), "at": self.now(),
-                                     "attempts": job["attempts"], "key": key, "parts": len(parts)}, status="sent")
-        self.jobs.enqueue("metrics.pull", {"post": p["id"]}, key=f"metrics:{p['id']}", delay=self.s.setting("metrics_after_hours") * 3600)
+                raise Permanent(f"{CHANNEL[channel]} {e}")
+            raise ConnectionError(f"{CHANNEL[channel]} {e}")
+        with self.change() as st:
+            p = st.posts[pl["post"]]
+            p.pop("sending", None)
+            p["status"] = "published"
+            st.outbox.append({"idempotency_key": key, "post": p["id"], "status": "sent", "attempt": job["attempts"], "at": self.now(), "channel": channel, "parts": parts})
+            st._log("publisher", "published", post=p["id"], attempts=job["attempts"])
+            self.audit.record("publisher", "post.published", f"post:{p['id']}", {"key": key, "attempt": job["attempts"]})
+            d, h = pl["slot"]
+            self.s.put("sent", p["id"], {"post": p["id"], "channel": channel, "slot": [d, h], "due": slot_ts(d, h), "at": self.now(),
+                                         "attempts": job["attempts"], "key": key, "parts": len(parts)}, status="sent")
+            self.jobs.enqueue("metrics.pull", {"post": p["id"]}, key=f"metrics:{p['id']}", delay=self.s.setting("metrics_after_hours") * 3600)
+        log.info("post published", extra={"ctx": {"post": pl["post"], "channel": channel, "attempt": job["attempts"]}})
         return {"sent": key}
 
     def reconnect(self, user, channel):
         self._require(user, "channel.reconnect")
+        if channel not in CHANNEL.values():
+            raise KeyError(channel)
         self.audit.record(user, "channel.reconnected", f"channel:{channel}", None, USERS[user]["role"])
         dead = [j for j in self.jobs.list("dead") if j["kind"] == "post.publish" and CHANNEL[self.studio.posts[j["payload"]["post"]]["channel"]] == channel]
         for j in dead:
@@ -176,7 +260,16 @@ class Service:
     def _metrics(self, pl):
         sent = self.s.get("sent", pl["post"])
         c, (d, h) = sent["channel"], sent["slot"]
+        done = self.s.get("result", pl["post"])
+        if done:  # a repeat after a crash must not teach the model the same post twice
+            return {"ratio": done["ratio"], "already": True}
         r = self.adapters[CHANNEL[c]].call("insights", post=pl["post"])
+        if r["impressions"] <= 0:
+            raise ConnectionError(f"{CHANNEL[c]} has no impressions yet")
+        with self.s.tx():
+            return self._learn(pl, r, c, d, h)
+
+    def _learn(self, pl, r, c, d, h):
         rate = r["engagements"] / r["impressions"]
         forecast = BASE_RATE[c] * engagement(c, d, h)
         ratio = round(rate / forecast, 2)
@@ -221,32 +314,39 @@ class Service:
         pr = self.s.get("proposal", pid)
         if not pr or pr["_status"] != "open":
             raise KeyError(pid)
-        if accept:
-            self.studio.schedule(pid, user, *pr["to"])
-        data = {k: v for k, v in pr.items() if not k.startswith("_")}
-        self.s.put("proposal", pid, dict(data, decided_by=user, decided_at=self.now()), status="accepted" if accept else "declined")
-        self.audit.record(user, "move.accepted" if accept else "move.declined", f"post:{pid}", {"to": pr["to"]}, USERS[user]["role"])
+        with self.change() as st:
+            if accept:
+                st.schedule(pid, user, *pr["to"])
+            data = {k: v for k, v in pr.items() if not k.startswith("_")}
+            self.s.put("proposal", pid, dict(data, decided_by=user, decided_at=self.now()), status="accepted" if accept else "declined", expect_version=pr["_version"])
+            self.audit.record(user, "move.accepted" if accept else "move.declined", f"post:{pid}", {"to": pr["to"]}, USERS[user]["role"])
         if accept:
             self.queue_week(user)
 
     # ---------------------------------------------------------------- brand kit
     def add_banned(self, user, word, why=""):
         self._require(user, "brand.edit")
-        word = word.strip().lower()
-        if not word or word in BRAND["banned"]:
-            raise ValueError("empty or already banned")
-        BRAND["banned"].append(word)
-        self.s.set_setting("banned_added", (self.s.setting("banned_added") or []) + [word])
-        self.audit.record(user, "brand.banned_added", "brand:banned", {"word": word, "why": why}, USERS[user]["role"])
-        return self.jobs.enqueue("brand.recheck", {"word": word, "by": user, "why": why}, key=f"recheck:banned:{word}")
+        word = " ".join(word.split()).lower()
+        if not 2 <= len(word) <= 60:
+            raise ValueError("a banned word is 2 to 60 characters")
+        with self.change() as st:
+            if word in st.kit()["banned"]:
+                raise ValueError("already banned")
+            st.banned.append(word)
+            self.audit.record(user, "brand.banned_added", "brand:banned", {"word": word, "why": why}, USERS[user]["role"])
+            return self.jobs.enqueue("brand.recheck", {"word": word, "by": user, "why": why}, key=f"recheck:banned:{word}")
 
     def _recheck(self, pl):
+        with self.change():
+            return self._pull_back(pl)
+
+    def _pull_back(self, pl):
         pulled, live = [], []
         for p in sorted(self.studio.posts.values(), key=lambda p: p["id"]):
-            hit = any(i["severity"] == "block" for i in brand.check(p))
+            hit = any(i["severity"] == "block" for i in brand.check(p, self.studio.kit()))
             if p["status"] == "published" and pl["word"] in p["text"].lower():
                 live.append(p["id"])
-            if p["status"] in ("in_review", "approved", "scheduled") and hit:
+            if p["status"] in ("in_review", "approved", "scheduled") and hit and not p.get("sending"):
                 was = p["status"]
                 p["status"], p["slot"], p["approvals"] = "changes_requested", None, {}
                 p["comments"].append({"by": "brand kit", "text": f"“{pl['word']}” was added to the banned words. {pl['why']}".strip()})
@@ -278,19 +378,37 @@ class Service:
         self.s.put("report", pl["week"], rep, status="sent")
         text = (f"First-week campaign, {pl['week']}: {len(sent)} posts out, {reach:,} impressions, {avg}x the forecast engagement; "
                 f"best: {rep['best']}. Held before send: {', '.join(held) or 'none'}.")
-        self.adapters["Slack"].call("send", to=self.s.setting("report_channel"), text=text)
-        self.adapters["Email"].call("send", to=self.s.setting("report_email"), text=text)
+        for via, to in (("Slack", self.s.setting("report_channel")), ("Email", self.s.setting("report_email"))):
+            self.notify(text, f"notify:report:{pl['week']}:{via}", via, to)  # one job each: a failed email doesn't repeat the Slack message
         return {"sent_to": ["Slack", "Email"]}
 
     # ---------------------------------------------------------------- admin
     def error_action(self, user, job_id, what):
         self._require(user, "errors.manage")
-        (self.jobs.retry if what == "retry" else self.jobs.drop)(job_id, user)
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        if what == "retry":
+            return self.jobs.retry(job_id, user)
+        with self.change() as st:
+            self.jobs.drop(job_id, user)
+            p = st.posts.get(job["payload"].get("post")) if job["kind"] == "post.publish" else None
+            if p and p["status"] == "scheduled" and p["slot"] == job["payload"]["slot"]:
+                # without this the post would sit on the calendar and silently never go out
+                unsure = p.pop("sending", None)
+                p["status"], p["slot"] = "approved", None
+                p["comments"].append({"by": "publisher", "text": "Sending was dropped." + (" Check the channel first: it may already be there." if unsure else "")})
 
     def update_setting(self, user, k, v):
         self._require(user, "settings.edit")
         if k not in DEFAULT_SETTINGS:
             raise KeyError(k)
+        if k in LIMITS:
+            lo, hi = LIMITS[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+                raise ValueError(f"{k} is a number from {lo} to {hi}")
+        elif not isinstance(v, str) or not 1 <= len(v.strip()) <= 200:
+            raise ValueError(f"{k} is a short text")
         old = self.s.setting(k)
         self.s.set_setting(k, v)
         self.audit.record(user, "setting.changed", f"setting:{k}", {"from": old, "to": v}, USERS[user]["role"])
@@ -322,7 +440,6 @@ def demo_run():
     adapters = {k: Mock(k, {"insights": insights} if k in CHANNEL.values() else None) for k in ENV}
     svc = Service(Studio(), store, adapters)
     st = svc.studio
-    added = []
 
     def attempt(fn, *a):
         try:
@@ -337,51 +454,46 @@ def demo_run():
             tick(60)
         svc.jobs.run_due()
 
-    try:
-        # Friday before: Nora fixes and submits; Sam and Priya approve; Claude drafts the uncovered point.
-        st.fix("P-01", "nora"); st.fix("P-05", "nora")
-        st.edit("P-03", "nora", alt="A senior technician and a new hire loading tools into a van"); st.fix("P-03", "nora")
-        st.edit("P-02", "nora", text="New field service technicians now run jobs alone after 5.5 days instead of 9. Three habits made the difference. "
-                                     + brand.utm("x"))
-        st.suggest("K4")
-        for pid in ("P-01", "P-03", "P-04", "P-05", "P-08", "P-09"):
-            st.submit(pid, "nora")
-            st.approve(pid, "sam")
-        st.approve("P-01", "priya"); st.approve("P-04", "priya")
-        st.auto_schedule("sam")
-        tick(30 * 60)
-        st.submit("P-02", "nora"); st.approve("P-02", "sam")
-        st.schedule("P-02", "sam", 4, 12)                                 # Friday lunch, dragged by Sam
-        attempt(svc.queue_week, "priya")                                  # legal approves, it doesn't schedule
-        svc.queue_week("sam")
-        svc.queue_week("nora")                                            # pressed twice: nothing queued again
-        adapters["X"].fail_next(1, ChannelError(429, "Too Many Requests: rate limit for this app, retry after 60s"))
-        until(1, 12, 30)                                                  # Tue: P-05 metrics in, a move proposed for P-02
-        attempt(svc.decide_proposal, "priya", "P-02", True)
-        until(1, 15)
-        svc.decide_proposal("sam", "P-02", True)
-        until(2, 14)                                                      # Wed 14:00
-        attempt(svc.add_banned, "nora", "no new tools")
-        svc.add_banned("sam", "no new tools", "We sell software; the line undercuts the product.")
-        added.append("no new tools")
-        until(4, 10)                                                      # Fri: Nora rewrites P-08, Sam re-approves
-        st.edit("P-08", "nora", text=st.posts["P-08"]["text"].replace("Three habits, no new tools.", "Three planned habits."))
-        st.submit("P-08", "nora"); st.approve("P-08", "sam")
-        st.auto_schedule("sam")
-        svc.queue_week("sam")
-        adapters["Instagram"].fail_next(1, ChannelError(401, "Unauthorized: the access token has expired"))
-        until(5, 11, 30)
-        attempt(svc.reconnect, "sam", "Instagram")
-        attempt(svc.error_action, "nora", 1, "retry")
-        tick(10 * 60)
-        svc.reconnect("omar", "Instagram")
-        until(7, 12, 5)                                                   # Monday after: every result is in
-        svc.send_report("sam", "2026-W49")
-        svc.send_report("omar", "2026-W49")                               # already sent this week
-        until(7, 12, 10)
-        attempt(svc.update_setting, "sam", "move_threshold", 1.1)
-        svc.update_setting("omar", "move_threshold", 1.2)
-    finally:
-        for w in added:
-            BRAND["banned"].remove(w)
+    # Friday before: Nora fixes and submits; Sam and Priya approve; Claude drafts the uncovered point.
+    svc.act("nora", "fix", "P-01"); svc.act("nora", "fix", "P-05")
+    svc.act("nora", "edit", "P-03", alt="A senior technician and a new hire loading tools into a van"); svc.act("nora", "fix", "P-03")
+    svc.act("nora", "edit", "P-02", text="New field service technicians now run jobs alone after 5.5 days instead of 9. Three habits made the difference. "
+                                 + brand.utm("x"))
+    svc.act("nora", "suggest", "K4")
+    for pid in ("P-01", "P-03", "P-04", "P-05", "P-08", "P-09"):
+        svc.act("nora", "submit", pid)
+        svc.act("sam", "approve", pid)
+    svc.act("priya", "approve", "P-01"); svc.act("priya", "approve", "P-04")
+    svc.act("sam", "auto_schedule")
+    tick(30 * 60)
+    svc.act("nora", "submit", "P-02"); svc.act("sam", "approve", "P-02")
+    svc.act("sam", "schedule", "P-02", 4, 12)                                 # Friday lunch, dragged by Sam
+    attempt(svc.queue_week, "priya")                                  # legal approves, it doesn't schedule
+    svc.queue_week("sam")
+    svc.queue_week("nora")                                            # pressed twice: nothing queued again
+    adapters["X"].fail_next(1, ChannelError(429, "Too Many Requests: rate limit for this app, retry after 60s"))
+    until(1, 12, 30)                                                  # Tue: P-05 metrics in, a move proposed for P-02
+    attempt(svc.decide_proposal, "priya", "P-02", True)
+    until(1, 15)
+    svc.decide_proposal("sam", "P-02", True)
+    until(2, 14)                                                      # Wed 14:00
+    attempt(svc.add_banned, "nora", "no new tools")
+    svc.add_banned("sam", "no new tools", "We sell software; the line undercuts the product.")
+    until(4, 10)                                                      # Fri: Nora rewrites P-08, Sam re-approves
+    svc.act("nora", "edit", "P-08", text=st.posts["P-08"]["text"].replace("Three habits, no new tools.", "Three planned habits."))
+    svc.act("nora", "submit", "P-08"); svc.act("sam", "approve", "P-08")
+    svc.act("sam", "auto_schedule")
+    svc.queue_week("sam")
+    adapters["Instagram"].fail_next(1, ChannelError(401, "Unauthorized: the access token has expired"))
+    until(5, 11, 30)
+    attempt(svc.reconnect, "sam", "Instagram")
+    attempt(svc.error_action, "nora", 1, "retry")
+    tick(10 * 60)
+    svc.reconnect("omar", "Instagram")
+    until(7, 12, 5)                                                   # Monday after: every result is in
+    svc.send_report("sam", "2026-W49")
+    svc.send_report("omar", "2026-W49")                               # already sent this week
+    until(7, 12, 10)
+    attempt(svc.update_setting, "sam", "move_threshold", 1.1)
+    svc.update_setting("omar", "move_threshold", 1.2)
     return svc

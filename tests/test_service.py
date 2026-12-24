@@ -90,7 +90,7 @@ def test_weekly_report_once(run):
 
 def test_audit_chain_and_jobs(run):
     assert run.audit.verify()["ok"]
-    assert run.jobs.counts() == {"done": 20}
+    assert run.jobs.counts() == {"done": 22}  # the report is one message job per destination
 
 
 def test_queue_twice_queues_nothing_new():
@@ -157,7 +157,7 @@ def test_api():
 
     from cadence.api import make_app
     svc, clock = make()
-    c = TestClient(make_app(svc))
+    c = TestClient(make_app(svc, dev=True))
     assert c.get("/api/posts", headers={"X-User": "nobody"}).status_code == 403
     assert len(c.get("/api/posts", headers={"X-User": "priya"}).json()) == 8
     assert c.post("/api/posts/P-08/submit", headers={"X-User": "nora"}).json()["status"] == "in_review"
@@ -169,5 +169,5 @@ def test_api():
     assert c.post("/api/week/queue", headers={"X-User": "sam"}).json()["queued"] == ["P-08"]
     assert c.post("/api/brand/banned", json={"word": "synergy"}, headers={"X-User": "sam"}).status_code == 409
     assert c.post("/api/channels/X/reconnect", headers={"X-User": "omar"}).json() == {"retried": []}
-    assert c.get("/api/health").json()["audit"]["ok"]
+    assert c.get("/api/health", headers={"X-User": "omar"}).json()["audit"]["ok"]
     assert c.get("/api/proposals", headers={"X-User": "sam"}).json() == []

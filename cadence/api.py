@@ -1,154 +1,283 @@
-"""The service API (FastAPI). X-User stands in for your SSO.
+"""The service API (FastAPI).
 
     pip install "fastapi<0.130" "uvicorn<0.40"
-    CADENCE_SERVICE=1 CADENCE_DB=var/service.db uvicorn cadence.api:app --port 8000
+    python -m cadence token sam                  # prints a token, and the hash that goes in CADENCE_TOKENS
+    CADENCE_SERVICE=1 CADENCE_TOKENS=sam:<hash> uvicorn cadence.api:app --port 8000
 
+Requests carry `Authorization: Bearer <token>`. CADENCE_DEV=1 accepts an X-User header instead, for
+local use only. A worker thread runs due jobs; stop the server and it finishes the job in hand.
+
+    GET  /healthz, /readyz                       alive; database and worker fine
     GET  /api/posts                              every post with its checks, approvals and slot
+    PUT  /api/posts/{id} {text, alt}             edit (writer)
     POST /api/posts/{id}/submit|approve          the review flow (roles from the studio)
+    POST /api/posts/{id}/changes {note}
     POST /api/posts/{id}/schedule {day, hour}    within the calendar rules
     POST /api/week/queue                         queue a publish job per scheduled post, held to its slot
     POST /api/brand/banned {word, why}           ban a word; every post in flight is rechecked
     GET  /api/results, /api/proposals, /api/reports
     POST /api/proposals/{id}/accept|decline
     POST /api/channels/{name}/reconnect          after a channel token expired; retries its dead jobs
-    GET  /api/jobs, /api/errors, /api/audit, /api/logs, /api/health
+    GET  /api/jobs, /api/errors, /api/audit, /api/logs, /api/health   (admin)
     POST /api/errors/{job}/retry|drop, PUT /api/settings/{key}, POST /api/worker/run
 """
-from __future__ import annotations
-
+import contextlib
+import logging
 import os
+import threading
+from typing import Any, Optional
 
 try:
-    from fastapi import Body, FastAPI, Header, HTTPException
+    from fastapi import Depends, FastAPI, HTTPException, Request
+    from fastapi.responses import JSONResponse
+    from pydantic import BaseModel, Field, StrictInt
 except ImportError:  # pragma: no cover
     FastAPI = None
 
-from .platform.auth import Forbidden
+from .platform.auth import Forbidden, Tokens
+from .platform.store import Conflict
 from .service import Service
 from .studio import Denied
 
+log = logging.getLogger("cadence.api")
+MAX_BODY = 64 * 1024
+HEADERS = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
+           "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'"}
 
-def make_app(svc):
+if FastAPI:
+    class Edit(BaseModel):
+        text: Optional[str] = Field(None, min_length=1, max_length=5000)
+        alt: Optional[str] = Field(None, max_length=1000)
+
+    class Note(BaseModel):
+        note: str = Field(min_length=1, max_length=1000)
+
+    class Slot(BaseModel):
+        day: StrictInt
+        hour: StrictInt
+
+    class Word(BaseModel):
+        word: str = Field(max_length=200)
+        why: str = Field("", max_length=300)
+
+    class Setting(BaseModel):
+        value: Any = None
+
+
+class Worker(threading.Thread):
+    """Runs due jobs until told to stop. A failure in the loop is logged and the loop goes on."""
+
+    def __init__(self, svc, every=2.0):
+        super().__init__(name="cadence-worker", daemon=True)
+        self.svc, self.every, self.halt = svc, every, threading.Event()
+
+    def run(self):
+        while not self.halt.is_set():
+            try:
+                self.svc.jobs.run_due(limit=20)
+            except Exception:  # noqa: BLE001
+                log.exception("worker loop")
+            self.halt.wait(self.every)
+
+    def stop(self):
+        self.halt.set()
+        self.join(timeout=20)
+
+
+class BodyLimit:
+    """Refuses a request body over the limit while it streams in, with or without a Content-Length."""
+
+    def __init__(self, app, limit=MAX_BODY):
+        self.app, self.limit = app, limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        body, more = b"", True
+        while more:
+            m = await receive()
+            if m["type"] == "http.disconnect":
+                return
+            body += m.get("body", b"")
+            more = m.get("more_body", False)
+            if len(body) > self.limit:
+                return await JSONResponse({"detail": "The request is too large."}, 413, HEADERS)(scope, receive, send)
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await self.app(scope, replay, send)
+
+
+def make_app(svc, tokens=None, dev=False, worker=None):
     from .platform.logs import RECENT
 
-    app = FastAPI(title="Cadence", version="2.0")
+    @contextlib.asynccontextmanager
+    async def life(_app):
+        if worker:
+            worker.start()
+        yield
+        if worker:
+            worker.stop()
 
-    def guard(fn, *a):
+    app = FastAPI(title="Cadence", version="3.0", lifespan=life, docs_url="/docs" if dev else None, redoc_url=None, openapi_url="/openapi.json" if dev else None)
+    app.add_middleware(BodyLimit)
+
+    @app.middleware("http")
+    async def headers(request, call_next):
+        r = await call_next(request)
+        for k, v in HEADERS.items():
+            if k != "Content-Security-Policy" or request.url.path != "/docs":
+                r.headers[k] = v
+        return r
+
+    def answer(status):
+        async def handle(_request, exc):
+            return JSONResponse({"detail": str(exc)}, status)
+        return handle
+
+    for exc, status in ((Forbidden, 403), (Denied, 409), (ValueError, 409), (Conflict, 409)):
+        app.add_exception_handler(exc, answer(status))
+
+    @app.exception_handler(KeyError)
+    async def missing(request, exc):
+        log.info("not found", extra={"ctx": {"path": request.url.path, "key": str(exc)}})
+        return JSONResponse({"detail": "Not found."}, 404)
+
+    def caller(request: Request):
+        user = (tokens.user(request.headers.get("authorization")) if tokens else None) or (request.headers.get("x-user") if dev else None)
+        if not user:
+            raise HTTPException(401, "Send a valid bearer token.", {"WWW-Authenticate": "Bearer"})
+        svc.roles.require(user, "read")
+        return user
+
+    def admin(user: str = Depends(caller)):
+        svc.roles.require(user, "admin.read")
+        return user
+
+    @app.get("/healthz")
+    def alive():
+        return {"ok": True}
+
+    @app.get("/readyz")
+    def ready():
+        ok = worker is None or worker.is_alive()
         try:
-            return fn(*a)
-        except Forbidden as e:
-            raise HTTPException(403, str(e))
-        except Denied as e:
-            raise HTTPException(409, str(e))
-        except KeyError:
-            raise HTTPException(404, "Not found.")
-        except ValueError as e:
-            raise HTTPException(409, str(e))
-
-    def read(who):
-        guard(svc.roles.require, who, "read")
+            svc.s.x("SELECT 1").fetchone()
+        except Exception:  # noqa: BLE001
+            ok = False
+        return JSONResponse({"ok": ok}, 200 if ok else 503)
 
     @app.get("/api/posts")
-    def posts(x_user: str = Header(...)):
-        read(x_user)
-        return [svc.studio.view(p) for p in sorted(svc.studio.posts)]
+    def posts(user: str = Depends(caller)):
+        with svc.look() as st:
+            return [st.view(p) for p in sorted(st.posts)]
+
+    @app.put("/api/posts/{pid}")
+    def edit(pid: str, body: Edit, user: str = Depends(caller)):
+        return svc.act(user, "edit", pid, text=body.text, alt=body.alt)
 
     @app.post("/api/posts/{pid}/schedule")
-    def schedule(pid: str, body: dict = Body(...), x_user: str = Header(...)):
-        read(x_user)
-        return guard(svc.studio.schedule, pid, x_user, int(body["day"]), int(body["hour"]))
+    def schedule(pid: str, body: Slot, user: str = Depends(caller)):
+        return svc.act(user, "schedule", pid, body.day, body.hour)
 
-    @app.post("/api/posts/{pid}/{what}")
-    def review(pid: str, what: str, x_user: str = Header(...)):
-        read(x_user)
-        if what not in ("submit", "approve"):
-            raise HTTPException(404, "Use submit or approve.")
-        return guard(getattr(svc.studio, what), pid, x_user)
+    @app.post("/api/posts/{pid}/changes")
+    def changes(pid: str, body: Note, user: str = Depends(caller)):
+        return svc.act(user, "request_changes", pid, body.note)
+
+    @app.post("/api/posts/{pid}/submit")
+    def submit(pid: str, user: str = Depends(caller)):
+        return svc.act(user, "submit", pid)
+
+    @app.post("/api/posts/{pid}/approve")
+    def approve(pid: str, user: str = Depends(caller)):
+        return svc.act(user, "approve", pid)
 
     @app.post("/api/week/queue", status_code=202)
-    def queue(x_user: str = Header(...)):
-        return guard(svc.queue_week, x_user)
+    def queue(user: str = Depends(caller)):
+        return svc.queue_week(user)
 
     @app.post("/api/brand/banned", status_code=202)
-    def banned(body: dict = Body(...), x_user: str = Header(...)):
-        return guard(svc.add_banned, x_user, body.get("word", ""), body.get("why", ""))
+    def banned(body: Word, user: str = Depends(caller)):
+        return svc.add_banned(user, body.word, body.why)
 
     @app.get("/api/results")
-    def results(x_user: str = Header(...)):
-        read(x_user)
+    def results(user: str = Depends(caller)):
         return {"results": svc.s.list("result"), "learned": svc.s.setting("learned"), "rechecks": svc.s.list("recheck")}
 
     @app.get("/api/proposals")
-    def proposals(x_user: str = Header(...)):
-        read(x_user)
+    def proposals(user: str = Depends(caller)):
         return svc.s.list("proposal")
 
     @app.post("/api/proposals/{pid}/{what}")
-    def decide(pid: str, what: str, x_user: str = Header(...)):
+    def decide(pid: str, what: str, user: str = Depends(caller)):
         if what not in ("accept", "decline"):
             raise HTTPException(404, "Use accept or decline.")
-        guard(svc.decide_proposal, x_user, pid, what == "accept")
+        svc.decide_proposal(user, pid, what == "accept")
         return svc.s.get("proposal", pid)
 
     @app.get("/api/reports")
-    def reports(x_user: str = Header(...)):
-        read(x_user)
+    def reports(user: str = Depends(caller)):
         return svc.s.list("report")
 
     @app.post("/api/channels/{name}/reconnect")
-    def reconnect(name: str, x_user: str = Header(...)):
-        return guard(svc.reconnect, x_user, name)
+    def reconnect(name: str, user: str = Depends(caller)):
+        return svc.reconnect(user, name)
 
     @app.post("/api/worker/run")
-    def worker(x_user: str = Header(...)):
-        read(x_user)
+    def run_worker(user: str = Depends(admin)):
         return svc.jobs.run_due()
 
     @app.get("/api/jobs")
-    def jobs(x_user: str = Header(...)):
-        read(x_user)
+    def jobs(user: str = Depends(admin)):
         return svc.jobs.list(limit=200)
 
     @app.get("/api/errors")
-    def errors(x_user: str = Header(...)):
-        read(x_user)
+    def errors(user: str = Depends(admin)):
         return svc.jobs.list("dead")
 
     @app.post("/api/errors/{job_id}/{what}")
-    def error_action(job_id: int, what: str, x_user: str = Header(...)):
+    def error_action(job_id: int, what: str, user: str = Depends(caller)):
         if what not in ("retry", "drop"):
             raise HTTPException(404, "Use retry or drop.")
-        guard(svc.error_action, x_user, job_id, what)
+        svc.error_action(user, job_id, what)
         return svc.jobs.get(job_id)
 
     @app.put("/api/settings/{k}")
-    def setting(k: str, body: dict = Body(...), x_user: str = Header(...)):
-        guard(svc.update_setting, x_user, k, body.get("value"))
+    def setting(k: str, body: Setting, user: str = Depends(caller)):
+        svc.update_setting(user, k, body.value)
         return {"key": k, "value": svc.s.setting(k)}
 
     @app.get("/api/audit")
-    def audit(x_user: str = Header(...)):
-        read(x_user)
+    def audit(user: str = Depends(admin)):
         return {"entries": svc.audit.entries(limit=200), "verify": svc.audit.verify()}
 
     @app.get("/api/logs")
-    def logs(x_user: str = Header(...)):
-        read(x_user)
+    def logs(user: str = Depends(admin)):
         return list(RECENT)
 
     @app.get("/api/health")
-    def health():
+    def health(user: str = Depends(admin)):
         return {"ok": True, "jobs": svc.jobs.counts(), "audit": svc.audit.verify(), "integrations": svc.integrations()}
 
     return app
 
 
-def _service():
+def _service(env=os.environ):
+    import sys
+
     from .platform.logs import setup
     from .platform.store import Store
-    setup()
-    os.makedirs("var", exist_ok=True)
-    return make_app(Service(store=Store(os.environ.get("CADENCE_DB", "var/service.db"))))
+    tokens, dev = Tokens(env.get("CADENCE_TOKENS")), env.get("CADENCE_DEV") == "1"
+    if not tokens.hashes and not dev:
+        raise SystemExit("Set CADENCE_TOKENS (python -m cadence token <user>), or CADENCE_DEV=1 on your own machine.")
+    setup(stream=sys.stderr)
+    svc = Service(store=Store(env.get("CADENCE_DB", "var/service.db")))
+    return make_app(svc, tokens, dev, Worker(svc))
 
 
 app = _service() if FastAPI and os.environ.get("CADENCE_SERVICE") == "1" else None

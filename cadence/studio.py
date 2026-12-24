@@ -52,6 +52,22 @@ class Studio:
         self.log = []
         self.outbox = []
         self.failures = {}  # post id -> number of times the API should fail first
+        self.banned = []    # words the brand lead added to the kit
+        self.now = None     # callable returning (day, hour) in the campaign week; None: no clock
+
+    SAVED = ("posts", "log", "outbox", "banned")
+
+    def state(self):
+        """Everything a restart must bring back, as plain JSON data."""
+        return copy.deepcopy({k: getattr(self, k) for k in self.SAVED})
+
+    def load(self, state):
+        for k in self.SAVED:
+            if k in state:
+                setattr(self, k, copy.deepcopy(state[k]))
+
+    def kit(self):
+        return dict(BRAND, banned=BRAND["banned"] + [w for w in self.banned if w not in BRAND["banned"]])
 
     def _new(self, pid, d):
         p = {"id": pid, "channel": d["channel"], "angle": d["angle"], "text": d["text"], "image": d.get("image"), "alt": d.get("alt"),
@@ -60,16 +76,23 @@ class Studio:
         return p
 
     def _log(self, who, what, **kw):
-        self.log.append({"seq": len(self.log) + 1, "who": who, "what": what, **kw})
+        self.log.append({"seq": (self.log[-1]["seq"] if self.log else 0) + 1, "who": who, "what": what, **kw})
+        del self.log[:-1000]  # the audit log keeps everything
+
+    def _not_sending(self, p):
+        if p.get("sending"):
+            raise Denied(f"{p['id']} is being sent right now")
 
     def role(self, user):
+        if user not in USERS:
+            raise Denied(f"{user} has no role in the studio")
         return USERS[user]["role"]
 
     def view(self, pid):
         """A post with everything code knows about it."""
         p = self.posts[pid]
-        issues = brand.check(p)
-        out = dict(p, issues=issues, score=brand.score(issues), requires=brand.requires(p),
+        issues = brand.check(p, self.kit())
+        out = dict(p, issues=issues, score=brand.score(issues), requires=brand.requires(p, self.kit()),
                    blocked=any(i["severity"] == "block" for i in issues),
                    covers=[k["id"] for k in KEY_POINTS if any(a.lower() in p["text"].lower() for a in k["anchors"])])
         if p["channel"] == "x":
@@ -96,8 +119,8 @@ class Studio:
         """Apply the mechanical fix for one rule (or all of them)."""
         p = self.posts[pid]
         if rule is None:
-            return self.edit(pid, user, text=brand.fix_all(p))
-        issue = next((i for i in brand.check(p) if i["rule"] == rule and i["fix"]), None)
+            return self.edit(pid, user, text=brand.fix_all(p, self.kit()))
+        issue = next((i for i in brand.check(p, self.kit()) if i["rule"] == rule and i["fix"]), None)
         if not issue:
             raise Denied(f"no one-click fix for {rule}")
         return self.edit(pid, user, text=brand.apply_fix(p["text"], issue["fix"]))
@@ -124,10 +147,10 @@ class Studio:
             raise Denied(f"{pid} is {p['status']}, not in review")
         if user == p["author"]:
             raise Denied("nobody approves their own post")
-        need = brand.requires(p)
+        need = brand.requires(p, self.kit())
         if r not in need:
             raise Denied(f"this post needs {' and '.join(need)} approval; {USERS[user]['name']} is {r}")
-        if brand.check(p) and any(i["severity"] == "block" for i in brand.check(p)):
+        if any(i["severity"] == "block" for i in brand.check(p, self.kit())):
             raise Denied("the post has blocking issues")
         p["approvals"][r] = {"by": user, "version": p["version"]}
         self._log(user, f"approved as {r}", post=pid)
@@ -141,6 +164,7 @@ class Studio:
             raise Denied("writers edit; reviewers request changes")
         if p["status"] not in ("in_review", "approved", "scheduled"):
             raise Denied(f"{pid} is {p['status']}")
+        self._not_sending(p)
         if not note.strip():
             raise Denied("say what needs to change")
         p["status"], p["slot"], p["approvals"] = "changes_requested", None, {}
@@ -166,6 +190,10 @@ class Studio:
         p = self.posts[pid]
         w = self.week
         out = []
+        if not (isinstance(day, int) and isinstance(hour, int) and 0 <= day < len(w["days"]) and 0 <= hour < 24):
+            return ["that isn't an hour of the campaign week"]
+        if self.now and (day, hour) <= tuple(self.now()):
+            out.append("that time has passed")
         if day in w["blackout"] or str(day) in w["blackout"]:
             out.append(w["blackout"].get(day) or w["blackout"].get(str(day)))
         if not (w["window"][0] <= hour < w["window"][1]):
@@ -184,6 +212,7 @@ class Studio:
             raise Denied("legal approves; it doesn't schedule")
         if p["status"] not in ("approved", "scheduled"):
             raise Denied(f"{pid} is {p['status']}; only approved posts can be scheduled")
+        self._not_sending(p)
         probs = self.slot_problems(pid, day, hour)
         if probs:
             raise Denied("can't schedule there: " + "; ".join(probs))
@@ -221,12 +250,12 @@ class Studio:
         for p in sorted(self.posts.values(), key=lambda p: (p["slot"] or [9, 99], p["id"])):
             if p["status"] != "scheduled" or tuple(p["slot"]) > (day, hour):
                 continue
-            need = brand.requires(p)
+            need = brand.requires(p, self.kit())
             if not all(r in p["approvals"] and p["approvals"][r]["version"] == p["version"] for r in need):
                 p["status"] = "changes_requested"
                 self._log("publisher", "held: approvals don't match the current version", post=p["id"])
                 continue
-            if any(i["severity"] == "block" for i in brand.check(p)):
+            if any(i["severity"] == "block" for i in brand.check(p, self.kit())):
                 p["status"], p["slot"] = "changes_requested", None
                 p["comments"].append({"by": "publisher", "text": "Held at send time: the post breaks a brand rule added after it was approved."})
                 self._log("publisher", "held: breaks a brand rule added after approval", post=p["id"])

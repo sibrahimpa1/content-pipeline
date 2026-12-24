@@ -31,7 +31,7 @@ The demo is a made-up campaign for Fieldnote (a field service scheduling tool) i
 
 Behind the studio is a production-shaped service (`cadence/service.py`, `cadence/platform/`), run here through one campaign week with a fake clock:
 
-- **Publishing is a job per post**, keyed by post, version and slot, and held until the slot. At send time it checks again that the approvals match the current version and that the post passes the current brand kit. A rate limit retries with the same idempotency key, so nothing posts twice; an expired channel token waits in the error queue until an admin reconnects the channel.
+- **Publishing is a job per post**, keyed by post, version and slot, and held until the slot. State, jobs and audit entries are saved in one transaction, and jobs are leased: if the worker dies right after a channel accepted a post, the next run asks the channel for the idempotency key before sending again. A post more than two hours late waits for a new slot, so an outage doesn't end in a burst. At send time it checks again that the approvals match the current version and that the post passes the current brand kit. A rate limit retries with the same idempotency key, so nothing posts twice; an expired channel token waits in the error queue until an admin reconnects the channel.
 - **Results against forecast.** A day after a post goes out, its results are pulled and compared with the forecast its slot was chosen on. The best-time model learns from the gap, and posts still waiting are checked against what it learned. When a free slot now looks clearly better, the brand lead gets a proposal to move the post; nothing moves on its own.
 - **Rule changes reach posts early.** When the brand lead bans a word, every post in review, approved or scheduled is rechecked at once. Posts that now break a rule go back to the writer with a note, and their publish jobs stand down, days before send time.
 - **A weekly report** to Slack and email: what went out, what was held, results against forecast, and which key points of the article reached each channel.
@@ -58,13 +58,14 @@ pip install -r requirements.txt && python -m pytest -q
 The service, with Docker:
 
 ```bash
-cp .env.example .env      # channel tokens, Slack, SMTP; the demo needs none
-docker compose up --build # http://localhost:8007/docs
+cp .env.example .env
+python -m cadence token sam          # put the printed entry in CADENCE_TOKENS
+docker compose up --build            # http://localhost:8007
 ```
 
 | Endpoint | What it does |
 |---|---|
-| `GET /api/posts` | Every post with its checks, approvals and slot (`X-User` stands in for your SSO) |
+| `GET /api/posts` | Every post with its checks, approvals and slot (`Authorization: Bearer <token>`) |
 | `POST /api/posts/{id}/submit\|approve`, `POST /api/posts/{id}/schedule` | The review flow and the calendar rules |
 | `POST /api/week/queue` | A publish job per scheduled post, held to its slot; safe to press twice |
 | `POST /api/brand/banned` | Ban a word; every post in flight is rechecked |

@@ -30,9 +30,15 @@ def sentence_of(n):
     return None
 
 
-def check(post):
+def term(w):
+    """A banned word on its own, whatever it starts or ends with: \\b would never match c++ or 100%."""
+    return r"(?<![\w%])" + re.escape(w.lower()) + r"(?!\w)"
+
+
+def check(post, kit=None):
     """post: {channel, text, image?, alt?}. Returns a list of issues."""
-    ch = BRAND["channels"][post["channel"]]
+    kit = kit or BRAND
+    ch = kit["channels"][post["channel"]]
     text = post["text"]
     low = text.lower()
     out = []
@@ -46,24 +52,24 @@ def check(post):
         n = m.group(0).replace(",", ".")
         if any(a <= m.start() < b for a, b in skip):
             continue
-        if n not in known and n.rstrip("%") not in known:
+        if n not in known:  # 40% is not in an article that says 40 teams
             add("claim", "block", f"{n} isn't in the article. Every number has to come from the source.", span=[m.start(), m.end()])
-    for w in BRAND["banned"]:
-        for m in re.finditer(r"\b" + re.escape(w) + r"\b", low):
+    for w in kit["banned"]:
+        for m in re.finditer(term(w), low):
             add("banned", "block", f"“{text[m.start():m.end()]}” is on the banned-words list.", span=[m.start(), m.end()])
-    for w in BRAND["absolute"]:
-        for m in re.finditer(r"(?<![\w%])" + re.escape(w) + r"(?![\w])", low):
+    for w in kit["absolute"]:
+        for m in re.finditer(term(w), low):
             add("absolute", "block", f"“{text[m.start():m.end()]}” is an absolute claim we can't back.", span=[m.start(), m.end()])
-    for c in BRAND["competitors"]:
-        for m in re.finditer(r"\b" + re.escape(c.lower()) + r"\b", low):
+    for c in kit["competitors"]:
+        for m in re.finditer(term(c), low):
             add("competitor", "block", f"Mentions {c}. We don't name competitors in social posts.", span=[m.start(), m.end()])
     for m in re.finditer(r"\bfield ?note\b", text, re.I):
-        if m.group(0) != BRAND["product"] and not any(a <= m.start() < b for a, b in skip):
-            add("product_name", "warn", f"Write “{BRAND['product']}”, not “{m.group(0)}”.",
-                fix={"kind": "replace", "from": m.group(0), "to": BRAND["product"]}, span=[m.start(), m.end()])
+        if m.group(0) != kit["product"] and not any(a <= m.start() < b for a, b in skip):
+            add("product_name", "warn", f"Write “{kit['product']}”, not “{m.group(0)}”.",
+                fix={"kind": "replace", "from": m.group(0), "to": kit["product"]}, span=[m.start(), m.end()])
     bangs = text.count("!")
-    if bangs > BRAND["max_exclamations"]:
-        add("exclamations", "warn", f"{bangs} exclamation marks; the brand allows {BRAND['max_exclamations']}.", fix={"kind": "exclamations"})
+    if bangs > kit["max_exclamations"]:
+        add("exclamations", "warn", f"{bangs} exclamation marks; the brand allows {kit['max_exclamations']}.", fix={"kind": "exclamations"})
     tags = re.findall(r"#\w+", text)
     if len(tags) > ch["hashtags"]:
         add("hashtags", "warn", f"{len(tags)} hashtags; {ch['name']} posts use at most {ch['hashtags']}.", fix={"kind": "hashtags", "keep": ch["hashtags"]})
@@ -125,21 +131,22 @@ def apply_fix(text, fix):
     raise ValueError(k)
 
 
-def fix_all(post):
+def fix_all(post, kit=None):
     """Apply every mechanical fix, re-checking after each one."""
     text = post["text"]
     for _ in range(10):
-        fixes = [i["fix"] for i in check(dict(post, text=text)) if i["fix"]]
+        fixes = [i["fix"] for i in check(dict(post, text=text), kit) if i["fix"]]
         if not fixes:
             break
         text = apply_fix(text, fixes[0])
     return text
 
 
-def requires(post):
+def requires(post, kit=None):
     """Who must approve, decided by what the post says."""
+    kit = kit or BRAND
     need = ["brand"]
-    if any(p.lower() in post["text"].lower() for p in BRAND["quoted_people"]) or re.search(r"\d+%", post["text"]):
+    if any(p.lower() in post["text"].lower() for p in kit["quoted_people"]) or re.search(r"\d+%", post["text"]):
         need.append("legal")
     return need
 

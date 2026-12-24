@@ -1,6 +1,9 @@
 """Builds site/index.html: the studio, seeded with a realistic mid-week state
 produced by the same Python workflow the tests run."""
+import base64
+import hashlib
 import json
+import re
 from pathlib import Path
 
 from . import evals
@@ -72,12 +75,19 @@ def payload():
             "evals": evals.run(), "svc": svc_payload()}
 
 
+def with_csp(html):
+    """Only the scripts built into the page may run: no injected script, no outside request."""
+    hashes = " ".join("'sha256-" + base64.b64encode(hashlib.sha256(s.encode()).digest()).decode() + "'" for s in re.findall(r"<script>(.*?)</script>", html, re.S))
+    csp = f"default-src 'none'; script-src {hashes}; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+    return html.replace('<meta charset="utf-8">', f'<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="{csp}">', 1)
+
+
 def build(out=ROOT / "site" / "index.html"):
     html = (WEB / "index.html").read_text()
-    data = json.dumps(payload(), separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/")
+    data = json.dumps(payload(), separators=(",", ":"), ensure_ascii=False).replace("<", "\\u003c")
     html = (html.replace("/*CSS*/", (WEB / "style.css").read_text())
                 .replace("/*DATA*/", "window.CADENCE = " + data + ";")
                 .replace("/*BRAND*/", (WEB / "brand.js").read_text())
                 .replace("/*APP*/", (WEB / "ops.js").read_text() + "\n" + (WEB / "app.js").read_text()))
-    Path(out).write_text(html)
+    Path(out).write_text(with_csp(html))
     return str(Path(out).relative_to(ROOT))

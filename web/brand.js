@@ -6,6 +6,7 @@
     var NUM = /\d+(?:[.,]\d+)?%?/g;
     var EMOJI = /[\u{1F300}-\u{1FAFF}☀-➿]/gu;
     function esc(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+    function term(w) { return new RegExp("(?<![\\w%])" + esc(w.toLowerCase()) + "(?!\\w)", "g"); }
     function sourceNumbers() {
       var t = SOURCE.paragraphs.join(" ") + " " + SOURCE.title, out = {};
       (t.match(NUM) || []).forEach(function (n) { out[n.replace(",", ".")] = 1; });
@@ -22,11 +23,11 @@
       spans(NUM, text).forEach(function (m) {
         var n = m[2].replace(",", ".");
         if (skipped(m[0])) return;
-        if (!known[n] && !known[n.replace(/%$/, "")]) add("claim", "block", n + " isn't in the article. Every number has to come from the source.", null, [m[0], m[1]]);
+        if (!known[n]) add("claim", "block", n + " isn't in the article. Every number has to come from the source.", null, [m[0], m[1]]);
       });
-      B.banned.forEach(function (w) { spans(new RegExp("\\b" + esc(w) + "\\b", "g"), low).forEach(function (m) { add("banned", "block", "“" + text.slice(m[0], m[1]) + "” is on the banned-words list.", null, [m[0], m[1]]); }); });
-      B.absolute.forEach(function (w) { spans(new RegExp("(?<![\\w%])" + esc(w) + "(?![\\w])", "g"), low).forEach(function (m) { add("absolute", "block", "“" + text.slice(m[0], m[1]) + "” is an absolute claim we can't back.", null, [m[0], m[1]]); }); });
-      B.competitors.forEach(function (c) { spans(new RegExp("\\b" + esc(c.toLowerCase()) + "\\b", "g"), low).forEach(function (m) { add("competitor", "block", "Mentions " + c + ". We don't name competitors in social posts.", null, [m[0], m[1]]); }); });
+      B.banned.forEach(function (w) { spans(term(w), low).forEach(function (m) { add("banned", "block", "“" + text.slice(m[0], m[1]) + "” is on the banned-words list.", null, [m[0], m[1]]); }); });
+      B.absolute.forEach(function (w) { spans(term(w), low).forEach(function (m) { add("absolute", "block", "“" + text.slice(m[0], m[1]) + "” is an absolute claim we can't back.", null, [m[0], m[1]]); }); });
+      B.competitors.forEach(function (c) { spans(term(c), low).forEach(function (m) { add("competitor", "block", "Mentions " + c + ". We don't name competitors in social posts.", null, [m[0], m[1]]); }); });
       spans(/\bfield ?note\b/gi, text).forEach(function (m) {
         if (m[2] !== B.product && !skipped(m[0])) add("product_name", "warn", "Write “" + B.product + "”, not “" + m[2] + "”.", { kind: "replace", from: m[2], to: B.product }, [m[0], m[1]]);
       });

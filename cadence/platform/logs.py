@@ -4,15 +4,24 @@ for the admin view."""
 import collections
 import json
 import logging
+import re
 import time
 
 RECENT = collections.deque(maxlen=300)
+SECRET = re.compile(r"(?i)\b(bearer\s+|(?:access_?token|api_?key|secret|password)[=:]\s*)[^\s\"',&}]+|\b(?:sk-|xox[a-z]-)[\w-]{8,}")
+
+
+def redact(v):
+    if isinstance(v, str):
+        return SECRET.sub(lambda m: (m.group(1) or "") + "[redacted]", v)
+    return v
 
 
 class JsonFormatter(logging.Formatter):
     def format(self, record):
         d = {"ts": round(getattr(record, "created", time.time()), 3), "level": record.levelname.lower(), "logger": record.name, "msg": record.getMessage()}
         d.update(getattr(record, "ctx", {}) or {})
+        d = {k: redact(v) for k, v in d.items()}
         return json.dumps(d, ensure_ascii=False)
 
 

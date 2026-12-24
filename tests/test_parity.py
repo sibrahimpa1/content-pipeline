@@ -13,6 +13,7 @@ EXTRA = [
     {"channel": "linkedin", "text": "We always ship 12 updates a week with Field note. Synergy. " + "word " * 300},
     {"channel": "instagram", "text": "No image here 😀😀😀😀😀😀😀 #one", "image": None},
     {"channel": "x", "text": "Thread test. " * 40},
+    {"channel": "linkedin", "text": "Hire 40% faster, in 9% of the time, with 40 teams and 5,5 days. Even in C++!"},
 ]
 
 

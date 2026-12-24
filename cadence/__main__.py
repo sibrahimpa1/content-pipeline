@@ -1,4 +1,4 @@
-"""python -m cadence demo | eval | site"""
+"""python -m cadence demo | eval | site | token <user>"""
 import json
 import sys
 
@@ -45,6 +45,11 @@ def main(argv):
     if cmd == "site":
         from . import sitebuild
         print("wrote", sitebuild.build())
+        return 0
+    if cmd == "token" and len(argv) == 2:
+        from .platform.auth import Tokens
+        token, digest = Tokens.make()
+        print(f"token (give it to {argv[1]}, it isn't stored):  {token}\nCADENCE_TOKENS entry:  {argv[1]}:{digest}")
         return 0
     print(__doc__)
     return 2
