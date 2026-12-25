@@ -22,19 +22,19 @@ def canon(n):
     return n.replace(",", "") if re.match(r"\d{1,3}(?:,\d{3})+(?!\d)", n) else n.replace(",", ".")
 
 
-def unit_after(text, end):
+def unit_after(text, end, units=UNITS):
     """The first thing the article counts within five words after a number, in the same sentence."""
     rest = re.split(r"[.!?;:\n]|\d", text[end:end + 80])[0]
     for w in re.findall(r"[a-z]+", rest.lower())[:5]:
-        if w in UNITS or w.rstrip("s") in UNITS:
-            return w if w in UNITS else w.rstrip("s")
+        if w in units or w.rstrip("s") in units:
+            return w if w in units else w.rstrip("s")
     return None
 
 
-def numbers(text):
+def numbers(text, units=None):
     """[(value, start, end, unit)] for every number that makes a claim."""
     skip = [m.span() for m in SKIP.finditer(text)]
-    return [(canon(m.group(0)), m.start(), m.end(), unit_after(text, m.end()))
+    return [(canon(m.group(0)), m.start(), m.end(), unit_after(text, m.end(), UNITS if units is None else units))
             for m in NUM.finditer(text) if not any(a <= m.start() < b for a, b in skip)]
 
 
@@ -52,16 +52,24 @@ def sentence_at(text, i):
     return text
 
 
-def build(source, terms=None):
-    """terms: {value or speaker: {embargo, embargo_why, channels, speaker}} set by the team."""
+def of(x):
+    """The article a post, claim or key point belongs to. Records from before there were several belong to the first."""
+    return x.get("story") or "S1"
+
+
+def build(source, terms=None, units=None, start=0, story=None):
+    """terms: {value or speaker: {embargo, embargo_why, channels, speaker}} set by the team.
+    start: how many claims the ledger already has; story: the article these belong to, for all but the first."""
     terms, out = terms or {}, []
 
     def claim(kind, value, where, sentence):
         c = next((c for c in out if c["kind"] == kind and c["value"] == value), None)
         if c is None:
             t = terms.get(value, {})
-            c = {"id": f"C{len(out) + 1}", "kind": kind, "value": value, "units": [], "where": [], "sentence": sentence, "status": "current", "was": [],
+            c = {"id": f"C{start + len(out) + 1}", "kind": kind, "value": value, "units": [], "where": [], "sentence": sentence, "status": "current", "was": [],
                  "speaker": None, "channels": None, "embargo": t.get("embargo"), "embargo_why": t.get("why")}
+            if story:
+                c["story"] = story
             out.append(c)
         if where not in c["where"]:
             c["where"].append(where)
@@ -69,7 +77,7 @@ def build(source, terms=None):
 
     for i, p in enumerate(source["paragraphs"] + [source["title"]]):
         where = i if i < len(source["paragraphs"]) else "title"
-        for n, a, _, unit in numbers(p):
+        for n, a, _, unit in numbers(p, units):
             c = claim("number", n, where, sentence_at(p, a))
             if unit and unit not in c["units"]:
                 c["units"].append(unit)
@@ -149,13 +157,15 @@ def correct(ledger, cid, new, by, why):
         raise ValueError("a percentage stays a percentage" if c["value"].endswith("%") else "this claim isn't a percentage")
     if new == c["value"]:
         raise ValueError("that is already the value")
-    old, src = c["value"], L["source"]
+    old, src = c["value"], next((s["source"] for s in L.get("stories", []) if s["id"] == of(c)), L["source"])
     for w in c["where"]:
         if w == "title":
             src["title"] = put_number(src["title"], old, shown)
         else:
             src["paragraphs"][w] = put_number(src["paragraphs"][w], old, shown)
-    for k in L["key_points"]:
+    for k in [k for k in L["key_points"] if of(k) == of(c)]:
+        if k.get("sentence"):
+            k["sentence"] = put_number(k["sentence"], old, shown)
         k["text"] = put_number(k["text"], old, shown)
         k["anchors"] = [put_number(a, old, shown) for a in k["anchors"]]
     c["sentence"] = put_number(c["sentence"], old, shown)

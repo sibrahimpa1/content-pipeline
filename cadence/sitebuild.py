@@ -52,7 +52,7 @@ def with_csp(html):
     return html.replace('<meta charset="utf-8">', f'<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="{csp}">', 1)
 
 
-SCRIPTS = ("brand.js", "planner.js", "studio.js", "exports.js")   # ports of the Python rules, tested against it
+SCRIPTS = ("brand.js", "story.js", "planner.js", "studio.js", "exports.js")   # ports of the Python rules, tested against it
 PAGE = ("icons.js", "art.js", "ui.js", "calendar.js", "board.js", "pages.js", "main.js")   # the interface, one closure
 
 

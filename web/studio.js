@@ -3,13 +3,13 @@
 (function (root) {
   "use strict";
   var node = typeof module !== "undefined" && module.exports;
-  var Brand = node ? require("./brand.js") : root.CadenceBrand, Planner = node ? require("./planner.js") : root.CadencePlanner;
+  var Brand = node ? require("./brand.js") : root.CadenceBrand, Planner = node ? require("./planner.js") : root.CadencePlanner, Story = node ? require("./story.js") : root.CadenceStory, of = Brand.of;
   var copy = function (x) { return JSON.parse(JSON.stringify(x)); };
   var name = function (s) { return s.replace("_", " "); };
   function Denied(msg) { this.message = msg; }
   Denied.prototype = Object.create(Error.prototype);
   function deny(msg) { throw new Denied(msg); }
-  var SAVED = ["posts", "log", "outbox", "banned", "ledger", "pauses", "fixes", "learned"];
+  var SAVED = ["posts", "log", "outbox", "banned", "ledger", "pauses", "fixes", "learned", "passed"];
   var HOW = ["edited", "correction posted", "taken down"];
 
   // data: {brand, url, campaign, users, week, reviews, engagement: {channel: [168]}, peak: {channel: [168]}, suggestions, state}
@@ -19,37 +19,41 @@
   }
   var P = Studio.prototype;
   P.state = function () { var o = {}, s = this; SAVED.forEach(function (k) { o[k] = copy(s[k]); }); return o; };
-  P.load = function (st) { var s = this; SAVED.forEach(function (k) { if (k in st) s[k] = copy(st[k]); }); this._kit = null; };
-  P.kit = function () {
-    var base = this.d.brand;
-    return Object.assign({}, base, { banned: base.banned.concat(this.banned.filter(function (w) { return base.banned.indexOf(w) < 0; })), claims: this.ledger.claims });
+  P.load = function (st) { var s = this; SAVED.forEach(function (k) { if (k in st) s[k] = copy(st[k]); }); };
+  P.kit = function (p) { return this._kit(of(p || {})); }; // the brand's rules, plus the claims, link and people of the post's article
+  P._kit = function (sid) {
+    var base = this.d.brand, s = this.stories().filter(function (x) { return x.id === sid; })[0] || {}, kit = Object.assign({}, base, { banned: base.banned.concat(this.banned.filter(function (w) { return base.banned.indexOf(w) < 0; })), claims: this._claims(sid), url: s.url || this.d.url, campaign: s.slug || this.d.campaign });
+    return s.units ? Object.assign(kit, { units: s.units, quoted_people: base.quoted_people.concat(s.people) }) : kit;
   };
-  P.B = function () { return Brand.make(this.kit(), null, this.d.url, this.d.campaign); };
+  P._claims = function (sid) { return this.ledger.claims.filter(function (c) { return of(c) === sid; }); };
+  P._used = function (p) { return Brand.used(p, this._claims(of(p))); };
+  P.B = function (p) { var k = this.kit(p); return Brand.make(k, null, k.url, k.campaign); };
   P.ids = function () { return Object.keys(this.posts).sort(); };
   P.post = function (pid) { return this.posts[pid] || deny("no post " + pid); };
   P._log = function (who, what, kw) { this.log.push(Object.assign({ seq: (this.log.length ? this.log[this.log.length - 1].seq : 0) + 1, at: this._clock(), who: who, what: what }, kw || {})); if (this.log.length > 1000) this.log.shift(); };
   P._sending = function (p) { if (p.sending) deny(p.id + " is being sent right now"); };
   P._seen = function (p, version) { if (version !== undefined && version !== null && version !== p.version) deny(p.id + " changed since you opened it; it is now version " + p.version); };
   P.role = function (u) { return this.users[u] ? this.users[u].role : deny(u + " has no role in the studio"); };
-  P.covers = function (p) { var low = p.text.toLowerCase(); return this.ledger.key_points.filter(function (k) { return k.anchors.some(function (a) { return low.indexOf(a.toLowerCase()) >= 0; }); }).map(function (k) { return k.id; }); };
+  P.covers = function (p) { var low = p.text.toLowerCase(); return this.ledger.key_points.filter(function (k) { return of(k) === of(p) && k.anchors.some(function (a) { return low.indexOf(a.toLowerCase()) >= 0; }); }).map(function (k) { return k.id; }); };
   P.view = function (pid) { return this.look(this.post(pid)); };
   P.look = function (p) {
-    var B = this.B(), iss = B.check(p), out = Object.assign({}, p, { issues: iss, score: B.score(iss), requires: B.requires(p), blocked: iss.some(function (i) { return i.severity === "block"; }), covers: this.covers(p), claims: Brand.used(p, this.ledger.claims) });
+    var B = this.B(p), iss = B.check(p), out = Object.assign({}, p, { issues: iss, score: B.score(iss), requires: B.requires(p), blocked: iss.some(function (i) { return i.severity === "block"; }), covers: this.covers(p), claims: this._used(p) });
     if (p.channel === "x") out.thread = B.splitThread(p.text);
     return out;
   };
   P._nextId = function () { var n = Math.max.apply(null, [0].concat(this.ids().map(function (i) { return +i.slice(2); }))) + 1; return "P-" + (n < 10 ? "0" : "") + n; };
-  P._new = function (pid, d, author, by) {
-    return { id: pid, channel: d.channel, angle: d.angle, text: d.text, image: d.image || null, alt: d.alt === undefined ? null : d.alt, status: "draft", version: 1, approvals: {}, comments: [], slot: null, hold: null, priority: false, author: author, drafted_by: by, claude_text: d.text, history: [{ version: 1, text: d.text, alt: d.alt === undefined ? null : d.alt, by: by, note: "First draft" }] };
+  P._new = function (pid, d, author, by, sid) {
+    return Object.assign(sid ? { story: sid } : {}, { id: pid, channel: d.channel, angle: d.angle, text: d.text, image: d.image || null, alt: d.alt === undefined ? null : d.alt, status: "draft", version: 1, approvals: {}, comments: [], slot: null, hold: null, priority: false, author: author, drafted_by: by, claude_text: d.text, history: [{ version: 1, text: d.text, alt: d.alt === undefined ? null : d.alt, by: by, note: "First draft" }] });
   };
 
   // ---------- writing ----------
-  P.create = function (user, channel, angle, text, image, alt) {
+  P.create = function (user, channel, angle, text, image, alt, sid) {
     if (this.role(user) !== "writer") deny("only the writer adds posts");
     if (!this.d.brand.channels[channel]) deny("unknown channel " + channel);
     if (!angle.trim() || !text.trim()) deny("a post needs a title and a text");
+    if (sid && sid !== "S1" && !(this.ledger.stories || []).some(function (s) { return s.id === sid; })) deny("no article " + sid);
     var pid = this._nextId();
-    this.posts[pid] = this._new(pid, { channel: channel, angle: angle.trim(), text: text, image: image, alt: alt }, user, user);
+    this.posts[pid] = this._new(pid, { channel: channel, angle: angle.trim(), text: text, image: image, alt: alt }, user, user, sid === "S1" ? null : sid);
     this._log(user, "created", { post: pid });
     return this.view(pid);
   };
@@ -67,7 +71,7 @@
     return this.view(pid);
   };
   P.fix = function (pid, user, rule) {
-    var p = this.post(pid), B = this.B();
+    var p = this.post(pid), B = this.B(p);
     if (!rule) return this.edit(pid, user, B.fixAll(p), null, "Fixed all");
     var i = B.check(p).filter(function (x) { return x.rule === rule && x.fix; })[0];
     if (!i) deny("no one-click fix for " + rule);
@@ -125,21 +129,70 @@
     if (["in_review", "approved", "scheduled"].indexOf(p.status) < 0) deny(pid + " is " + name(p.status));
     this._sending(p);
     if (!note.trim()) deny("say what needs to change");
-    p.comments.push({ by: user, text: note.trim() });
+    p.comments.push({ by: user, text: note.trim(), version: p.version });
     this._sendBack(p);
     this._log(user, "requested changes", { post: pid, note: note.trim() });
     return this.view(pid);
   };
   P.suggest = function (kp, user) {
-    var rec = this.d.suggestions[kp], s = this;
+    var rec = this.d.suggestions[kp], s = this, by = "claude", k = this.ledger.key_points.filter(function (x) { return x.id === kp; })[0] || {};
     if (this.role(user) !== "writer") deny("only the writer asks for drafts");
+    if (!rec && k.sentence) { rec = Story.fromPoint(k, this._kit(of(k))); by = "article"; }
     if (!rec) deny("no suggestion for " + kp);
     var on = this.ids().filter(function (i) { return s.covers(s.posts[i]).indexOf(kp) >= 0; });
     if (on.length) deny(kp + " is already covered by " + on.join(", "));
     var pid = this._nextId();
-    this.posts[pid] = this._new(pid, rec, "nora", "claude");
-    this._log("claude", "drafted", { post: pid, key_point: kp });
+    this.posts[pid] = this._new(pid, rec, "nora", by, k.story);
+    this._log(by, "drafted", { post: pid, key_point: kp });
     return this.view(pid);
+  };
+
+  // ---------- articles ----------
+  P.stories = function () { return [{ id: "S1", url: this.d.url, slug: this.d.campaign, source: this.ledger.source }].concat(this.ledger.stories || []); };
+  P.addStory = function (user, title, url, text, author) {
+    if (this.role(user) !== "writer") deny("only the writer adds articles");
+    var art, L = this.ledger, s = this;
+    try {
+      art = Story.read(title, url, text, author);
+      if (this.stories().some(function (x) { return x.url === art.url; })) throw new Error("this article is already here");
+    } catch (e) { deny(e.message); }
+    var made = Story.compose(art, "S" + ((L.stories || []).length + 2), L.claims.length, L.key_points.length), id = made.story.id;
+    L.stories = (L.stories || []).concat([made.story]); L.claims = L.claims.concat(made.claims); L.key_points = L.key_points.concat(made.key_points);
+    var posts = Story.drafts(made.story, made.key_points, this._kit(id)).map(function (d) { var pid = s._nextId(); s.posts[pid] = s._new(pid, d, user, "article", id); return pid; });
+    this._log(user, "added an article", { title: art.title, posts: posts });
+    return { id: id, claims: made.claims.length, key_points: made.key_points.length, posts: posts, by: "article" };
+  };
+
+  // ---------- rules learned from review ----------
+  P.banHits = function (word) { var s = this, B = this.B(); return this.ids().filter(function (i) { return B.find(word, s.posts[i].text).length || B.find(word, s.posts[i].alt || "").length; }).map(function (i) { return { id: i, status: s.posts[i].status }; }); };
+  P.learnedRules = function () {
+    var s = this, gone = Object.create(null), kit = this.kit(), B = this.B(), kept = [], out = [];
+    this.ids().forEach(function (pid) {
+      var p = s.posts[pid], mine = [];
+      p.comments.forEach(function (c) {
+        var h = p.history.filter(function (x) { return x.version === c.version; })[0];
+        if (!h || h.version >= p.version) return;
+        var left = Story.phrases(p.text);
+        Story.phrases(h.text).forEach(function (g) { if (left.indexOf(g) < 0 && mine.indexOf(g) < 0) mine.push(g); });
+      });
+      mine.forEach(function (g) { (gone[g] = gone[g] || []).push(pid); });
+    });
+    this.stories().forEach(function (x) { kept = kept.concat([x.source.title], x.source.paragraphs); });
+    this.ids().forEach(function (i) { if (["approved", "scheduled", "published"].indexOf(s.posts[i].status) >= 0) kept.push(s.posts[i].text); });
+    var known = kit.banned.concat(kit.absolute, this.passed);
+    Object.keys(gone).filter(function (g) { return gone[g].length > 1; }).sort(function (a, b) { return gone[b].length - gone[a].length || b.split(" ").length - a.split(" ").length || (a < b ? -1 : 1); }).forEach(function (g) {
+      if (known.indexOf(g) >= 0 || kept.some(function (t) { return B.find(g, t).length; })) return;
+      if (out.some(function (o) { return (" " + o.word + " ").indexOf(" " + g + " ") >= 0 && gone[g].every(function (p) { return o.posts.indexOf(p) >= 0; }); })) return;
+      out.push({ word: g, posts: gone[g], hits: s.banHits(g) });
+    });
+    return out.slice(0, 3);
+  };
+  P.passRule = function (user, word) {
+    if (this.role(user) !== "brand") deny("the brand lead decides on rules");
+    if (!this.learnedRules().some(function (r) { return r.word === word; })) deny("that rule isn't suggested");
+    this.passed.push(word);
+    this._log(user, "turned down a rule", { word: word });
+    return { word: word };
   };
 
   // ---------- claims ----------
@@ -166,7 +219,7 @@
   P._spread = function (cid, old, now, text, carry) {
     var s = this, pulled = [], live = [], carried = [];
     this.ids().forEach(function (pid) {
-      var p = s.posts[pid], said = Brand.used(p, s.ledger.claims).filter(function (u) { return u.id === cid; }), stale = said.filter(function (u) { return u.state !== "current"; });
+      var p = s.posts[pid], said = s._used(p).filter(function (u) { return u.id === cid; }), stale = said.filter(function (u) { return u.state !== "current"; });
       if (p.status === "published" && said.length) { if (s._liveFix(pid, cid, stale.length ? (s.claim(cid).kind === "number" ? stale[0].value : old) : now, now)) live.push(pid); }
       else if (stale.length && ["in_review", "approved", "scheduled"].indexOf(p.status) >= 0 && !p.sending) { p.comments.push({ by: "claims", text: text }); if (carry && s._carry(p, stale)) carried.push(pid); else { s._sendBack(p); pulled.push(pid); } }
     });
@@ -175,7 +228,7 @@
   P._carry = function (p, stale) { // the new number as a new version, back in review with its slot held
     var c = this.claim(stale[0].id), text = p.text, alt = p.alt;
     stale.forEach(function (u) { text = Brand.putNumber(text, u.value, Brand.spelled(c)); if (alt) alt = Brand.putNumber(alt, u.value, Brand.spelled(c)); });
-    if (this.B().check(Object.assign({}, p, { text: text, alt: alt })).some(function (i) { return i.severity === "block"; })) return false;
+    if (this.B(p).check(Object.assign({}, p, { text: text, alt: alt })).some(function (i) { return i.severity === "block"; })) return false;
     p.text = text; p.alt = alt; p.version++;
     p.status = "in_review"; p.approvals = {}; p.hold = p.slot || p.hold; p.slot = null;
     p.history.push({ version: p.version, text: text, alt: alt, by: "claims", note: stale[0].value + " corrected to " + c.value });
@@ -189,10 +242,10 @@
       var r = this.correctClaim(cid, lead, value, "preview", true), late = this.reviewForecast(), out = [];
       this.ids().forEach(function (pid) {
         var p = s.posts[pid], old = before.posts[pid], item = { id: pid, status: old.status, slot: old.slot || old.hold };
-        if (r.carried.indexOf(pid) >= 0) out.push(Object.assign(item, { action: "carry", needs: s.B().requires(p), diff: Brand.diff(old.text, p.text), late: !!p.hold && late[pid][0] > Planner.ab(p.hold) }));
+        if (r.carried.indexOf(pid) >= 0) out.push(Object.assign(item, { action: "carry", needs: s.B(p).requires(p), diff: Brand.diff(old.text, p.text), late: !!p.hold && late[pid][0] > Planner.ab(p.hold) }));
         else if (r.live.indexOf(pid) >= 0) out.push(Object.assign(item, { action: "live", reply: s.correction(s.fixes.filter(function (f) { return f.post === pid && f.claim === cid && f.status === "open"; })[0]) }));
         else if (r.pulled.indexOf(pid) >= 0) out.push(Object.assign(item, { action: "back" }));
-        else if ((p.status === "draft" || p.status === "changes_requested") && Brand.used(p, s.ledger.claims).some(function (u) { return u.id === cid && u.state !== "current"; })) out.push(Object.assign(item, { action: "draft" }));
+        else if ((p.status === "draft" || p.status === "changes_requested") && s._used(p).some(function (u) { return u.id === cid && u.state !== "current"; })) out.push(Object.assign(item, { action: "draft" }));
       });
       return { claim: cid, from: was, to: this.claim(cid).value, posts: out };
     } finally { this.load(before); }
@@ -200,7 +253,7 @@
   P.correction = function (f) { // the public note for a live post
     var c = this.claim(f.claim), num = c.kind === "number";
     return (num ? "Correction: this post said " + f.was + "." : "Correction: this post quotes a statement we have withdrawn.") + (f.now ? " The right number is " + Brand.spelled(c) + "." : num ? " We have withdrawn that number." : "") +
-      " " + this.d.url + "?utm_source=" + this.post(f.post).channel + "&utm_medium=social&utm_campaign=" + this.d.campaign;
+      " " + this.B(this.post(f.post)).utm(this.post(f.post).channel);
   };
   P._liveFix = function (pid, cid, says, now) { // at most one open fix per published post and claim
     var mine = this.fixes.filter(function (f) { return f.post === pid; });
@@ -227,14 +280,14 @@
   P.score = function (c, d, h) { var a = d * 24 + h; return Math.floor(this.d.engagement[c][a] * this.learned[c][this.d.peak[c][a]] * 1000 + 0.5); };
   P.scores = function () { var s = this, o = {}; Object.keys(this.d.brand.channels).forEach(function (c) { o[c] = []; for (var a = 0; a < s.week.days.length * 24; a++) o[c].push(s.score(c, Math.floor(a / 24), a % 24)); }); return o; };
   P._clock = function () { return this.nowAt === null ? null : Math.floor(this.nowAt); };
-  P._gates = function (p, reviews) { var e = Brand.embargo(p, this.ledger.claims), out = e ? [[Planner.ab(e.slot), e.why]] : []; if (reviews && reviews[p.id]) out.push(reviews[p.id]); return out; };
+  P._gates = function (p, reviews) { var e = Brand.embargo(p, this._claims(of(p))), out = e ? [[Planner.ab(e.slot), e.why]] : []; if (reviews && reviews[p.id]) out.push(reviews[p.id]); return out; };
   P.reviewForecast = function () {
     var s = this, now = this._clock(), n = this.week.days.length, d0 = now === null ? 0 : Math.floor(now / 24) + (now - Math.floor(now / 24) * 24 >= 17 ? 1 : 0), open = [], queue = { brand: 0, legal: 0 }, out = {};
     for (var d = Math.max(d0, 0); d < n; d++) if (d < 5 && !this.week.blackout[String(d)]) open.push(d);
     this.ids().forEach(function (pid) {
       var p = s.posts[pid];
       if (p.status !== "in_review") return;
-      s.B().requires(p).forEach(function (r) {
+      s.B(p).requires(p).forEach(function (r) {
         if (p.approvals[r]) return;
         var k = Math.floor(queue[r]++ / s.d.reviews[r]), a = k < open.length ? open[k] * 24 + 17 : n * 24;
         if (!out[pid] || a > out[pid][0]) out[pid] = [a, r + " review isn't expected"];

@@ -10,8 +10,9 @@ import json
 import math
 from pathlib import Path
 
-from . import brand, claims, planner, versions
-from .data import BRAND, KEY_POINTS, REVIEWS_PER_DAY, SOURCE, USERS, WEEK
+from . import brand, claims, planner, story, versions
+from .claims import of
+from .data import BRAND, CAMPAIGN, KEY_POINTS, REVIEWS_PER_DAY, SOURCE, SOURCE_URL, USERS, WEEK
 
 RECORDED = json.loads((Path(__file__).parent / "recorded.json").read_text())
 
@@ -68,13 +69,14 @@ class Studio:
         self.outbox = []
         self.failures = {}  # post id -> number of times the API should fail first
         self.banned = []    # words the brand lead added to the kit
-        self.ledger = {"claims": copy.deepcopy(BRAND["claims"]), "source": copy.deepcopy(SOURCE), "key_points": copy.deepcopy(KEY_POINTS), "changes": []}
+        self.ledger = {"claims": copy.deepcopy(BRAND["claims"]), "source": copy.deepcopy(SOURCE), "key_points": copy.deepcopy(KEY_POINTS), "changes": [], "stories": []}
+        self.passed = []    # suggested rules the brand lead turned down
         self.pauses = []    # [{id, channels, why, by, since, ended}]
         self.fixes = []     # published posts that state something since corrected: [{id, post, claim, was, now, status, how, by}]
         self.learned = {c: [1.0] * len(PEAKS[c]) for c in PEAKS}  # what results say about each audience peak (model.py)
         self.now = None     # callable returning (day, hour) in the campaign week; None: no clock
 
-    SAVED = ("posts", "log", "outbox", "banned", "ledger", "pauses", "fixes", "learned")
+    SAVED = ("posts", "log", "outbox", "banned", "ledger", "pauses", "fixes", "learned", "passed")
 
     def state(self):
         """Everything a restart must bring back, as plain JSON data."""
@@ -85,12 +87,24 @@ class Studio:
             if k in state:
                 setattr(self, k, copy.deepcopy(state[k]))
 
-    def kit(self):
-        return dict(BRAND, banned=BRAND["banned"] + [w for w in self.banned if w not in BRAND["banned"]], claims=self.ledger["claims"])
+    def kit(self, p=None):
+        """The rules for a post: the brand's, plus the claims, link and people of the article it comes from."""
+        return self._kit(of(p or {}))
 
-    def _new(self, pid, d, author="nora", by="claude"):
+    def _kit(self, sid):
+        kit = dict(BRAND, banned=BRAND["banned"] + [w for w in self.banned if w not in BRAND["banned"]], claims=self._claims(sid))
+        s = next((s for s in self.ledger.get("stories", []) if s["id"] == sid), None)
+        return dict(kit, url=s["url"], campaign=s["slug"], units=s["units"], quoted_people=BRAND["quoted_people"] + s["people"]) if s else kit
+
+    def _claims(self, sid):
+        return [c for c in self.ledger["claims"] if of(c) == sid]
+
+    def _used(self, p):
+        return claims.used(p, self._claims(of(p)))
+
+    def _new(self, pid, d, author="nora", by="claude", sid=None):
         text = d["text"]
-        return {"id": pid, "channel": d["channel"], "angle": d["angle"], "text": text, "image": d.get("image"), "alt": d.get("alt"),
+        return {**({"story": sid} if sid else {}), "id": pid, "channel": d["channel"], "angle": d["angle"], "text": text, "image": d.get("image"), "alt": d.get("alt"),
                 "status": "draft", "version": 1, "approvals": {}, "comments": [], "slot": None, "hold": None, "priority": False, "author": author,
                 "drafted_by": by, "claude_text": text, "history": [{"version": 1, "text": text, "alt": d.get("alt"), "by": by, "note": "First draft"}]}
 
@@ -115,29 +129,31 @@ class Studio:
     def view(self, pid):
         """A post with everything code knows about it."""
         p = self.posts[pid]
-        issues = brand.check(p, self.kit())
-        out = dict(p, issues=issues, score=brand.score(issues), requires=brand.requires(p, self.kit()),
-                   blocked=any(i["severity"] == "block" for i in issues), covers=self.covers(p), claims=claims.used(p, self.ledger["claims"]))
+        issues = brand.check(p, self.kit(p))
+        out = dict(p, issues=issues, score=brand.score(issues), requires=brand.requires(p, self.kit(p)),
+                   blocked=any(i["severity"] == "block" for i in issues), covers=self.covers(p), claims=self._used(p))
         if p["channel"] == "x":
             out["thread"] = brand.split_thread(p["text"])
         return out
 
     def covers(self, p):
-        return [k["id"] for k in self.ledger["key_points"] if any(a.lower() in p["text"].lower() for a in k["anchors"])]
+        return [k["id"] for k in self.ledger["key_points"] if of(k) == of(p) and any(a.lower() in p["text"].lower() for a in k["anchors"])]
 
     # ------------------------------------------------------------ writing
     def _next_id(self):
         return f"P-{max([int(p[2:]) for p in self.posts] or [0]) + 1:02d}"
 
-    def create(self, user, channel, angle, text, image=None, alt=None):
+    def create(self, user, channel, angle, text, image=None, alt=None, sid=None):
         if self.role(user) != "writer":
             raise Denied("only the writer adds posts")
         if channel not in BRAND["channels"]:
             raise Denied(f"unknown channel {channel}")
         if not angle.strip() or not text.strip():
             raise Denied("a post needs a title and a text")
+        if sid not in (None, "S1") and not any(s["id"] == sid for s in self.ledger.get("stories", [])):
+            raise Denied(f"no article {sid}")
         pid = self._next_id()
-        self.posts[pid] = self._new(pid, {"channel": channel, "angle": angle.strip(), "text": text, "image": image, "alt": alt}, user, user)
+        self.posts[pid] = self._new(pid, {"channel": channel, "angle": angle.strip(), "text": text, "image": image, "alt": alt}, user, user, None if sid == "S1" else sid)
         self._log(user, "created", post=pid)
         return self.view(pid)
 
@@ -163,8 +179,8 @@ class Studio:
         """Apply the mechanical fix for one rule (or all of them)."""
         p = self.posts[pid]
         if rule is None:
-            return self.edit(pid, user, text=brand.fix_all(p, self.kit()), note="Fixed all")
-        issue = next((i for i in brand.check(p, self.kit()) if i["rule"] == rule and i["fix"]), None)
+            return self.edit(pid, user, text=brand.fix_all(p, self.kit(p)), note="Fixed all")
+        issue = next((i for i in brand.check(p, self.kit(p)) if i["rule"] == rule and i["fix"]), None)
         if not issue:
             raise Denied(f"no one-click fix for {rule}")
         return self.edit(pid, user, text=brand.apply_fix(p["text"], issue["fix"]), note=f"Fixed {rule.replace('_', ' ')}")
@@ -218,10 +234,10 @@ class Studio:
         if user == p["author"]:
             raise Denied("nobody approves their own post")
         self._seen(p, version)
-        need = brand.requires(p, self.kit())
+        need = brand.requires(p, self.kit(p))
         if r not in need:
             raise Denied(f"this post needs {' and '.join(need)} approval; {USERS[user]['name']} is {r}")
-        if any(i["severity"] == "block" for i in brand.check(p, self.kit())):
+        if any(i["severity"] == "block" for i in brand.check(p, self.kit(p))):
             raise Denied("the post has blocking issues")
         p["approvals"][r] = {"by": user, "version": p["version"]}
         self._log(user, f"approved as {r}", post=pid)
@@ -247,7 +263,7 @@ class Studio:
         self._not_sending(p)
         if not note.strip():
             raise Denied("say what needs to change")
-        p["comments"].append({"by": user, "text": note.strip()})
+        p["comments"].append({"by": user, "text": note.strip(), "version": p["version"]})
         self._send_back(p)
         self._log(user, "requested changes", post=pid, note=note.strip())
         return self.view(pid)
@@ -257,18 +273,99 @@ class Studio:
 
     def suggest(self, kp_id, user="nora"):
         """Claude drafts a post for a key point no post covers yet."""
-        key = f"suggest:{kp_id}"
+        k = next((k for k in self.ledger["key_points"] if k["id"] == kp_id), {})
         if self.role(user) != "writer":
             raise Denied("only the writer asks for drafts")
-        if key not in self.recorded:
+        rec, by = self.recorded.get(f"suggest:{kp_id}"), "claude"
+        if not rec and k.get("sentence"):  # an added article: the sentence the point was read from
+            rec, by = story.from_point(k, self._kit(of(k))), "article"
+        if not rec:
             raise Denied(f"no suggestion for {kp_id}")
-        cov = brand.coverage([self.posts[p] for p in self.posts], self.ledger["key_points"])
-        if cov[kp_id]:
-            raise Denied(f"{kp_id} is already covered by {', '.join(cov[kp_id])}")
+        on = [p for p in sorted(self.posts) if kp_id in self.covers(self.posts[p])]
+        if on:
+            raise Denied(f"{kp_id} is already covered by {', '.join(on)}")
         pid = self._next_id()
-        self.posts[pid] = self._new(pid, self.recorded[key])
-        self._log("claude", "drafted", post=pid, key_point=kp_id)
+        self.posts[pid] = self._new(pid, rec, by=by, sid=k.get("story"))
+        self._log(by, "drafted", post=pid, key_point=kp_id)
         return self.view(pid)
+
+    # ------------------------------------------------------------ articles
+    def stories(self):
+        """Every article posts are made from, the first one included."""
+        return [{"id": "S1", "url": SOURCE_URL, "slug": CAMPAIGN, "source": self.ledger["source"]}] + self.ledger.get("stories", [])
+
+    def add_story(self, user, title, url, text, author=""):
+        if self.role(user) != "writer":
+            raise Denied("only the writer adds articles")
+        try:
+            return self.take_story(user, story.read(title, url, text, author))
+        except ValueError as e:
+            raise Denied(str(e))
+
+    def new_story(self, article):
+        """What code reads from an article, numbered to follow the ledger: nothing is saved yet."""
+        if any(s["url"] == article["url"] for s in self.stories()):
+            raise ValueError("this article is already here")
+        L = self.ledger
+        return story.compose(article, f"S{len(L.get('stories', [])) + 2}", len(L["claims"]), len(L["key_points"]))
+
+    def take_story(self, who, article, written=None):
+        """Add an article: its claims and key points join the ledger and its first posts become drafts.
+        written: {key_points, posts} from Claude, already checked by story.accept."""
+        new = self.new_story(article)
+        s, points = new["story"], new["key_points"]
+        if written and written["key_points"]:
+            points = [dict(k, id=f"K{len(self.ledger['key_points']) + i}", story=s["id"]) for i, k in enumerate(written["key_points"], 1)]
+        self.ledger.setdefault("stories", []).append(s)
+        self.ledger["claims"] += new["claims"]
+        self.ledger["key_points"] += points
+        kit, made = self._kit(s["id"]), []
+        by = "claude" if written and written["posts"] else "article"
+        writer = who if who in USERS else next(u for u in USERS if USERS[u]["role"] == "writer")
+        for d in written["posts"] if by == "claude" else story.drafts(s, new["key_points"], kit):
+            pid = self._next_id()
+            self.posts[pid] = self._new(pid, d, writer, by, s["id"])
+            made.append(pid)
+        self._log(who, "added an article", title=s["source"]["title"], posts=made)
+        return {"id": s["id"], "claims": len(new["claims"]), "key_points": len(points), "posts": made, "by": by}
+
+    # ------------------------------------------------------------ rules learned from review
+    def ban_hits(self, word):
+        """The posts a banned word would touch, and where each one stands."""
+        return [{"id": pid, "status": self.posts[pid]["status"]} for pid in sorted(self.posts)
+                if brand.find(word, self.posts[pid]["text"]) or brand.find(word, self.posts[pid]["alt"] or "")]
+
+    def learned_rules(self):
+        """Wording that left two or more posts after a reviewer asked for changes, and that no approved
+        post or article uses. The brand lead decides; nothing is banned on its own."""
+        gone, kit = {}, self.kit()
+        for pid in sorted(self.posts):
+            p, mine = self.posts[pid], []
+            for c in p["comments"]:
+                h = next((h for h in p["history"] if h["version"] == c.get("version")), None)
+                if h and h["version"] < p["version"]:
+                    left = set(story.phrases(p["text"]))
+                    mine += [g for g in story.phrases(h["text"]) if g not in left and g not in mine]
+            for g in mine:
+                gone.setdefault(g, []).append(pid)
+        kept = [t for s in self.stories() for t in [s["source"]["title"], *s["source"]["paragraphs"]]] + \
+               [self.posts[p]["text"] for p in sorted(self.posts) if self.posts[p]["status"] in ("approved", "scheduled", "published")]
+        known = kit["banned"] + kit["absolute"] + self.passed
+        out = []
+        for g in sorted((g for g in gone if len(gone[g]) > 1), key=lambda g: (-len(gone[g]), -len(g.split()), g)):
+            if g in known or any(set(gone[g]) <= set(o["posts"]) and f" {g} " in f" {o['word']} " for o in out) or any(brand.find(g, t) for t in kept):
+                continue
+            out.append({"word": g, "posts": gone[g], "hits": self.ban_hits(g)})
+        return out[:3]
+
+    def pass_rule(self, user, word):
+        if self.role(user) != "brand":
+            raise Denied("the brand lead decides on rules")
+        if word not in [r["word"] for r in self.learned_rules()]:
+            raise Denied("that rule isn't suggested")
+        self.passed.append(word)
+        self._log(user, "turned down a rule", word=word)
+        return {"word": word}
 
     # ------------------------------------------------------------ claims
     def correct_claim(self, cid, user, new, why, carry=False):
@@ -312,7 +409,7 @@ class Studio:
         pulled, live, carried = [], [], []
         for pid in sorted(self.posts):
             p = self.posts[pid]
-            said = [u for u in claims.used(p, self.ledger["claims"]) if u["id"] == cid]
+            said = [u for u in self._used(p) if u["id"] == cid]
             stale = [u for u in said if u["state"] != "current"]
             if p["status"] == "published" and said:
                 if self._live_fix(pid, cid, stale[0]["value"] if stale and self._claim(cid)["kind"] == "number" else old if stale else now, now):
@@ -332,7 +429,7 @@ class Studio:
         for u in stale:
             text = claims.put_number(text, u["value"], claims.spelled(c))
             alt = claims.put_number(alt, u["value"], claims.spelled(c)) if alt else alt
-        if any(i["severity"] == "block" for i in brand.check(dict(p, text=text, alt=alt), self.kit())):
+        if any(i["severity"] == "block" for i in brand.check(dict(p, text=text, alt=alt), self.kit(p))):
             return False
         p["text"], p["alt"], p["version"] = text, alt, p["version"] + 1
         p["status"], p["approvals"], p["hold"], p["slot"] = "in_review", {}, p["slot"] or p["hold"], None
@@ -348,19 +445,19 @@ class Studio:
         before, was = self.state(), self._claim(cid)["value"]
         try:
             r = self.correct_claim(cid, next(u for u in USERS if USERS[u]["role"] == "brand"), new, "preview", carry=True)
-            kit, late, out = self.kit(), self.review_forecast(), []
+            late, out = self.review_forecast(), []
             for pid in sorted(self.posts):
                 p, old = self.posts[pid], before["posts"][pid]
                 item = {"id": pid, "status": old["status"], "slot": old["slot"] or old["hold"]}
                 if pid in r["carried"]:
                     held = p["hold"] and planner.ab(p["hold"])
-                    out.append(dict(item, action="carry", needs=brand.requires(p, kit), diff=versions.diff(old["text"], p["text"]), late=held is not None and late[pid][0] > held))
+                    out.append(dict(item, action="carry", needs=brand.requires(p, self.kit(p)), diff=versions.diff(old["text"], p["text"]), late=held is not None and late[pid][0] > held))
                 elif pid in r["live"]:
                     f = next(f for f in self.fixes if f["post"] == pid and f["claim"] == cid and f["status"] == "open")
                     out.append(dict(item, action="live", reply=self.correction(f)))
                 elif pid in r["pulled"]:
                     out.append(dict(item, action="back"))
-                elif p["status"] in ("draft", "changes_requested") and any(u["id"] == cid and u["state"] != "current" for u in claims.used(p, kit["claims"])):
+                elif p["status"] in ("draft", "changes_requested") and any(u["id"] == cid and u["state"] != "current" for u in self._used(p)):
                     out.append(dict(item, action="draft"))
             return {"claim": cid, "from": was, "to": self._claim(cid)["value"], "posts": out}
         finally:
@@ -371,7 +468,7 @@ class Studio:
         said = f"Correction: this post said {f['was']}." if self._claim(f["claim"])["kind"] == "number" else "Correction: this post quotes a statement we have withdrawn."
         c = self._claim(f["claim"])
         right = f" The right number is {claims.spelled(c)}." if f["now"] else " We have withdrawn that number." if c["kind"] == "number" else ""
-        return said + right + " " + brand.utm(self.posts[f["post"]]["channel"])
+        return said + right + " " + brand.utm(self.posts[f["post"]]["channel"], self.kit(self.posts[f["post"]]))
 
     def _claim(self, cid):
         return next(c for c in self.ledger["claims"] if c["id"] == cid)
@@ -398,7 +495,7 @@ class Studio:
 
     def went_live(self, pid):
         """A claim can change while the post is on its way out; then it is live with the old value."""
-        for u in claims.used(self.posts[pid], self.ledger["claims"]):
+        for u in self._used(self.posts[pid]):
             if u["state"] != "current":
                 c = self._claim(u["id"])
                 self._live_fix(pid, c["id"], u["value"] if c["kind"] == "number" else c["value"], c["value"] if c["status"] == "current" else None)
@@ -436,7 +533,7 @@ class Studio:
     def _gates(self, p, reviews=None):
         """Times a post may not go out before: [[abs hour, why]]."""
         out = []
-        e = claims.embargo(p, self.ledger["claims"])
+        e = claims.embargo(p, self._claims(of(p)))
         if e:
             out.append([planner.ab(e[0]), e[1]])
         return out + ([reviews[p["id"]]] if reviews and p["id"] in reviews else [])
@@ -452,7 +549,7 @@ class Studio:
             p = self.posts[pid]
             if p["status"] != "in_review":
                 continue
-            for r in brand.requires(p, self.kit()):
+            for r in brand.requires(p, self.kit(p)):
                 if r in p["approvals"]:
                     continue
                 k = queue[r] // REVIEWS_PER_DAY[r]
@@ -695,12 +792,12 @@ class Studio:
                 continue
             if self.paused(p["channel"]):
                 continue
-            need = brand.requires(p, self.kit())
+            need = brand.requires(p, self.kit(p))
             if not all(r in p["approvals"] and p["approvals"][r]["version"] == p["version"] for r in need):
                 p["status"] = "changes_requested"
                 self._log("publisher", "held: approvals don't match the current version", post=p["id"])
                 continue
-            if any(i["severity"] == "block" for i in brand.check(p, self.kit())):
+            if any(i["severity"] == "block" for i in brand.check(p, self.kit(p))):
                 p["status"], p["slot"] = "changes_requested", None
                 p["comments"].append({"by": "publisher", "text": "Held at send time: the post breaks a brand rule added after it was approved."})
                 self._log("publisher", "held: breaks a brand rule added after approval", post=p["id"])

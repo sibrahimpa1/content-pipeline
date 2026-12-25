@@ -11,22 +11,40 @@
   function skips(text) { return matches(new RegExp("https?:\\/\\/\\S+|#" + W + "+|(?<!" + W + ")" + ND + "+\\/" + ND + "+(?!" + W + ")"), text).map(function (m) { return [m.index, m.index + m[0].length]; }); }
   function inside(sk, i) { return sk.some(function (s) { return s[0] <= i && i < s[1]; }); }
   function norm(s) { return s.replace(/[’‘]/g, "'").replace(/\s+/g, " ").trim().toLowerCase().replace(/[.,!?;: ]+$/, ""); }
-  function unitAfter(text, end) {
+  function unitAfter(text, end, units) {
     var rest = text.slice(end, end + 80).split(/[.!?;:\n]|\p{Nd}/u)[0], ws = (rest.toLowerCase().match(/[a-z]+/g) || []).slice(0, 5);
-    for (var i = 0; i < ws.length; i++) { if (UNITS.indexOf(ws[i]) >= 0) return ws[i]; var one = ws[i].replace(/s+$/, ""); if (UNITS.indexOf(one) >= 0) return one; }
+    for (var i = 0; i < ws.length; i++) { if (units.indexOf(ws[i]) >= 0) return ws[i]; var one = ws[i].replace(/s+$/, ""); if (units.indexOf(one) >= 0) return one; }
     return null;
   }
   var NUM = new RegExp(ND + "{1,3}(?:," + ND + "{3})+(?!" + ND + ")(?:\\." + ND + "+)?%?|" + ND + "+(?:[.,]" + ND + "+)?%?");
   function canon(n) { return /^\p{Nd}{1,3}(?:,\p{Nd}{3})+(?!\p{Nd})/u.test(n) ? n.replace(/,/g, "") : n.replace(/,/g, "."); }
-  function numbers(text) {
+  function numbers(text, units) {
     var sk = skips(text);
-    return matches(NUM, text).filter(function (m) { return !inside(sk, m.index); }).map(function (m) { var b = m.index + m[0].length; return { value: canon(m[0]), a: m.index, b: b, unit: unitAfter(text, b) }; });
+    return matches(NUM, text).filter(function (m) { return !inside(sk, m.index); }).map(function (m) { var b = m.index + m[0].length; return { value: canon(m[0]), a: m.index, b: b, unit: unitAfter(text, b, units || UNITS) }; });
   }
   function words(s) { return s.split(/\s+/).filter(Boolean); }
   function quotes(text) { return matches(/[“"]([^”"]{12,})[”"]/, text).filter(function (m) { return words(m[1]).length >= 4; }).map(function (m) { return { text: m[1], a: m.index + 1, b: m.index + 1 + m[1].length }; }); }
   function putNumber(text, old, now) {
     var k = old.indexOf("."), whole = (k < 0 ? old : old.slice(0, k)).replace(/(?<=\d)(?=(?:\d{3})+(?!\d))/g, ",?"), sk = skips(text);
     return text.replace(new RegExp("(?<![\\p{Nd}.,])" + whole + (k < 0 ? "" : "[.,]" + old.slice(k + 1)) + "(?![\\p{Nd}%]|[.,]\\p{Nd})", "gu"), function (m, i) { return inside(sk, i) ? m : now; });
+  }
+  function unskip(text) { var out = "", at = 0; skips(text).forEach(function (s) { out += text.slice(at, s[0]) + "."; at = s[1]; }); return out + text.slice(at); }
+  function sentenceAt(text, i) { var at = 0, all = text.split(/(?<=[.!?])\s+/), k; for (var j = 0; j < all.length; j++) { k = text.indexOf(all[j], at); at = k + all[j].length; if (k <= i && i < at) return all[j]; } return text; }
+  function of(x) { return x.story || "S1"; }
+  function build(source, units, start, story) { // the claims of an added article
+    var out = [];
+    function claim(kind, value, where, sentence) {
+      var c = out.filter(function (x) { return x.kind === kind && x.value === value; })[0];
+      if (!c) { c = { id: "C" + (start + out.length + 1), kind: kind, value: value, units: [], where: [], sentence: sentence, status: "current", was: [], speaker: null, channels: null, embargo: null, embargo_why: null, story: story }; out.push(c); }
+      if (c.where.indexOf(where) < 0) c.where.push(where);
+      return c;
+    }
+    source.paragraphs.concat([source.title]).forEach(function (p, i) {
+      var where = i < source.paragraphs.length ? i : "title";
+      numbers(p, units).forEach(function (n) { var c = claim("number", n.value, where, sentenceAt(p, n.a)); if (n.unit && c.units.indexOf(n.unit) < 0) c.units.push(n.unit); });
+      quotes(p).forEach(function (q) { claim("quote", q.text.replace(/,+$/, ""), where, p); });
+    });
+    return out;
   }
   function spelled(c) { var f = numbers(c.sentence).filter(function (n) { return n.value === c.value; })[0]; return f ? c.sentence.slice(f.a, f.b) : c.value; }
   function lookup(claims, value) {
@@ -49,7 +67,7 @@
     return best ? { slot: best.embargo, why: best.value + " is under embargo" + (best.embargo_why ? " (" + best.embargo_why + ")" : "") } : null;
   }
   function correct(ledger, cid, value, by, why) {
-    var L = JSON.parse(JSON.stringify(ledger)), c = L.claims.filter(function (x) { return x.id === cid; })[0], src = L.source;
+    var L = JSON.parse(JSON.stringify(ledger)), c = L.claims.filter(function (x) { return x.id === cid; })[0], src = ((L.stories || []).filter(function (s) { return s.id === of(c); })[0] || L).source;
     var shown = value.trim(); value = canon(shown);
     if (shown.replace(/,/g, ".") === value) shown = value;
     if (c.kind !== "number" || c.status !== "current") throw new Error("only a current number can be corrected");
@@ -58,7 +76,7 @@
     if (value === c.value) throw new Error("that is already the value");
     var old = c.value;
     c.where.forEach(function (w) { if (w === "title") src.title = putNumber(src.title, old, shown); else src.paragraphs[w] = putNumber(src.paragraphs[w], old, shown); });
-    L.key_points.forEach(function (k) { k.text = putNumber(k.text, old, shown); k.anchors = k.anchors.map(function (a) { return putNumber(a, old, shown); }); });
+    L.key_points.filter(function (k) { return of(k) === of(c); }).forEach(function (k) { if (k.sentence) k.sentence = putNumber(k.sentence, old, shown); k.text = putNumber(k.text, old, shown); k.anchors = k.anchors.map(function (a) { return putNumber(a, old, shown); }); });
     c.sentence = putNumber(c.sentence, old, shown);
     c.was = c.was.filter(function (w) { return w !== value; }).concat([old]);
     c.value = value;
@@ -106,7 +124,7 @@
       function add(rule, sev, msg, fix, span) { out.push({ rule: rule, severity: sev, message: msg, fix: fix || null, span: span || null }); }
       var claims = B.claims, sk = skips(text);
       function skipped(i) { return inside(sk, i); }
-      [["", numbers(text)], [" in the alt text", numbers(alt)]].forEach(function (g) {
+      [["", numbers(text, B.units)], [" in the alt text", numbers(alt, B.units)]].forEach(function (g) {
         g[1].forEach(function (n) {
           var f = lookup(claims, n.value), c = f.claim, span = g[0] ? null : [n.a, n.b];
           if (!c) add("claim", "block", n.value + g[0] + " isn't in the article. Every number has to come from the source.", null, span);
@@ -203,9 +221,9 @@
       parts.push(cur);
       return parts.map(function (p, i) { return p + " " + (i + 1) + "/" + parts.length; });
     }
-    return { check: check, score: score, applyFix: applyFix, fixAll: fixAll, requires: requires, splitThread: splitThread, xlen: xlen, find: find };
+    return { check: check, score: score, applyFix: applyFix, fixAll: fixAll, requires: requires, splitThread: splitThread, xlen: xlen, find: find, utm: utm };
   }
-  var api = { make: make, numbers: numbers, quotes: quotes, lookup: lookup, used: used, embargo: embargo, correct: correct, withdraw: withdraw, diff: diff, putNumber: putNumber, spelled: spelled };
+  var api = { make: make, build: build, of: of, unskip: unskip, numbers: numbers, quotes: quotes, lookup: lookup, used: used, embargo: embargo, correct: correct, withdraw: withdraw, diff: diff, putNumber: putNumber, spelled: spelled };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.CadenceBrand = api;
 })(this);

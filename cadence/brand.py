@@ -16,8 +16,10 @@ EMOJI = re.compile("[\U0001F300-\U0001FAFF☀-➿]")
 LINK = re.compile(r"https?://\S+?(?=[.,!?;:)\]”\"'’]*(?:\s|$))")
 
 
-def utm(channel):
-    return f"{SOURCE_URL}?utm_source={channel}&utm_medium=social&utm_campaign={CAMPAIGN}"
+def utm(channel, kit=None):
+    """The tracked article link. A kit made for another article carries that article's link and campaign."""
+    kit = kit or {}
+    return f"{kit.get('url', SOURCE_URL)}?utm_source={channel}&utm_medium=social&utm_campaign={kit.get('campaign', CAMPAIGN)}"
 
 
 def term(w):
@@ -50,7 +52,7 @@ def check(post, kit=None):
 
     claims = kit["claims"]
     skip = [m.span() for m in ledger.SKIP.finditer(text)]
-    for where, found in (("", ledger.numbers(text)), (" in the alt text", ledger.numbers(alt))):
+    for where, found in (("", ledger.numbers(text, kit.get("units"))), (" in the alt text", ledger.numbers(alt, kit.get("units")))):
         for n, a, b, unit in found:
             c, state = ledger.lookup(claims, n)
             span = None if where else [a, b]
@@ -97,14 +99,14 @@ def check(post, kit=None):
         add("emoji", "warn", f"{len(emojis)} emoji; {ch['name']} posts use at most {ch['emoji']}.", fix={"kind": "emoji", "keep": ch["emoji"]})
     links = LINK.findall(text)
     for l in links:
-        if not re.match(re.escape(SOURCE_URL) + r"(?:[/?#]|$)", l):
+        if not re.match(re.escape(kit.get("url", SOURCE_URL)) + r"(?:[/?#]|$)", l):
             continue
         src = re.search(r"[?&]utm_source=([^&#]*)", l)
         if not src or src.group(1) != post["channel"]:
             add("utm", "warn", f"The article link is tracked as {src.group(1) or 'nothing'}, so its clicks would count for the wrong channel." if src else
-                "The article link has no tracking, so this post won't show up in campaign reports.", fix={"kind": "link", "from": l, "to": utm(post["channel"])})
+                "The article link has no tracking, so this post won't show up in campaign reports.", fix={"kind": "link", "from": l, "to": utm(post["channel"], kit)})
     if not links and post["channel"] != "instagram":
-        add("link", "warn", "No link to the article.", fix={"kind": "append", "text": " " + utm(post["channel"])})
+        add("link", "warn", "No link to the article.", fix={"kind": "append", "text": " " + utm(post["channel"], kit)})
     body = LINK.sub("x" * 23, text)  # links count as 23 characters, as on X
     if not ch.get("thread") and len(body) > ch["hard"]:
         add("length", "block", f"{len(body)} characters; {ch['name']} allows {ch['hard']}.")
