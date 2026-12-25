@@ -25,6 +25,7 @@ The demo is a made-up campaign, stopped on a Tuesday. Switch between the writer,
 |---|---|
 | ![A campaign week with sent, scheduled and unplaced posts](docs/screenshots/calendar.png) | ![A review with the post, its checks and its approvals](docs/screenshots/review.png) |
 | ![Planner preview with a reason for each move](docs/screenshots/plan.png) | ![Editor with problems marked in the text](docs/screenshots/editor.png) |
+| ![An article with its numbers and quotes marked as claims](docs/screenshots/article.png) | ![A banned word suggested from past reviews, with the post it would send back](docs/screenshots/brand.png) |
 | ![A correction and what it does to each post](docs/screenshots/claims.png) | ![Results against forecast and good hours per channel](docs/screenshots/results.png) |
 
 ## Run it
