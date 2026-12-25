@@ -33,7 +33,7 @@ function $(s, el) { return (el || document).querySelector(s); }
 function $$(s, el) { return Array.prototype.slice.call((el || document).querySelectorAll(s)); }
 
 // ---------- words ----------
-function first(u) { return D.users[u] ? D.users[u].name.split(" ")[0] : { claude: "Claude", publisher: "Publisher", calendar: "Calendar", claims: "Claims", "brand kit": "Brand kit" }[u] || u; }
+function first(u) { return D.users[u] ? D.users[u].name.split(" ")[0] : { claude: "Claude", publisher: "Publisher", calendar: "Calendar", claims: "Claims", "brand kit": "Brand kit", article: "Article", cms: "CMS" }[u] || u; }
 function role() { return D.users[S.as].role; }
 function hh(h) { return PL.hh(h); }
 function dayName(a) { return D.week.days[Math.floor(a / 24)]; }

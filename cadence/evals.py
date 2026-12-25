@@ -1,8 +1,9 @@
 """Scores the brand checks on planted violations and tries every way around the approval and calendar rules."""
 import re
 
-from . import brand
+from . import brand, story
 from .data import KEY_POINTS, WEEK
+from .midweek import ARTICLE
 from .studio import RECORDED, Denied, Studio
 
 PLANTED = {
@@ -62,5 +63,19 @@ def run():
         re.sub(r"\s\d+/\d+$", "", " ".join(re.sub(r"\s\d+/\d+$", "", t) for t in th)).split() == RECORDED["P-05"]["text"].split()
     cov = brand.coverage([RECORDED[p] | {"id": p} for p in RECORDED if not p.startswith("suggest")], KEY_POINTS)
     g["Uncovered key points are found"] = [k for k, v in cov.items() if not v] == ["K4"]
+    s3 = Studio()
+    made = s3.add_story("nora", ARTICLE["title"], ARTICLE["url"], ARTICLE["text"], ARTICLE["author"])
+    looks = [s3.view(p) for p in made["posts"]]
+    g["Drafts from a new article pass every check"] = len(looks) >= 3 and not any(v["blocked"] for v in looks) and all(v["covers"] for v in looks)
+    g["One article's numbers can't back a post about another"] = s3.create("nora", "x", "Mix", "31% fewer callbacks.", sid="S2")["blocked"]
+    kit, bad = s3._kit("S2"), {"key_points": [{"text": "Invented", "anchor": "not in the article"}], "posts": [
+        {"channel": "x", "angle": "Invented number", "text": "Dispatchers got 90% of the day back."}, {"channel": "x", "angle": "Wrong unit", "text": "It took 22 companies."},
+        {"channel": "x", "angle": "Changed quote", "text": "“The phone never rings now, and everybody goes home early,” says Tomas Keller."}, {"channel": "linkedin", "angle": "Banned word", "text": "A game-changer of an hour."}]}
+    art = story.read(ARTICLE["title"], ARTICLE["url"], ARTICLE["text"], ARTICLE["author"])
+    kept = story.accept(bad, art, kit)
+    g["A model's invented numbers, units, quotes and key points are dropped"] = not kept["posts"] and not kept["key_points"]
+    for pid, word in (("P-04", "crew"), ("P-06", "month")):
+        s3.edit(pid, "nora", text=f"A seamless {word}."); s3.submit(pid, "nora"); s3.request_changes(pid, "sam", "Not us"); s3.edit(pid, "nora", text=f"A planned {word}.")
+    g["Wording taken out twice after review is suggested as a rule"] = [r["word"] for r in s3.learned_rules()] == ["seamless"]
     return {"posts": rows, "found_all": all(r["pass"] for r in rows), "fixes_leave_nothing_mechanical": fixed_clean,
             "guardrails": g, "ok": all(r["pass"] for r in rows) and fixed_clean and all(g.values())}

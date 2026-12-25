@@ -12,7 +12,7 @@ function parse() {
   S.route = Object.prototype.hasOwnProperty.call(VIEW, p[0]) ? p[0] : "board"; S.arg = p[1] || null;
 }
 function rail() {
-  var c = { queue: waiting(S.as).length, results: openProposals().length, source: st.fixes.filter(function (f) { return f.status === "open"; }).length }, u = D.users[S.as];
+  var c = { queue: waiting(S.as).length, results: openProposals().length, source: st.fixes.filter(function (f) { return f.status === "open"; }).length, admin: role() === "brand" ? st.learnedRules().length : 0 }, u = D.users[S.as];
   var demo = function (k) { return H`<button type="button" class="demo ${k}" data-act="demo" aria-haspopup="dialog" aria-label="Demo clock, ${clock(st.nowAt)}"><span><small>Demo time</small><b>${clock(st.nowAt)}</b></span>${icon("forward")}</button>`; };
   var me = function (k) { return H`<button type="button" class="me ${k}" data-act="who" aria-haspopup="dialog" aria-label="${"Signed in as " + u.name + ", " + ROLE[role()]}">${av(S.as)}<span><b>${u.name}</b><small>${ROLE[role()]}</small></span></button>`; };
   var logo = H`<a class="logo" href="#board" aria-label="Cadence"><span class="mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11v7M12 5v13M19 9v9" stroke-width="3.6"/></svg></span><span>Cadence</span></a>`;
@@ -45,7 +45,7 @@ function toCalendar() { if (S.route !== "calendar") { S.keep = true; location.ha
 
 // ---------- clicks ----------
 var ACT = {
-  undo: undo, closepop: closePop, who: function (b) { whoPop(b); }, demo: function (b) { demoPop(b); }, pause: function (b) { pausePop(b); }, new: function (b) { newPop(b); },
+  undo: undo, closepop: closePop, who: function (b) { whoPop(b); }, demo: function (b) { demoPop(b); }, pause: function (b) { pausePop(b); }, new: function (b) { newPop(b); }, article: function (b) { articlePop(b); },
   next: function () { var e = nextEvent(); closePop(); if (e) advance(e.at); }, day: function () { closePop(); advance(st.nowAt + 24); }, reset: function () { keep.off = true; keep(false); location.reload(); },
   plan: function () { openPlan("plan", { rearrange: false, in_review: false }); if (S.plan) toCalendar(); }, closeplan: function () { S.plan = null; render(); }, applyplan: applyPlan,
   resume: function (b) {
@@ -76,10 +76,11 @@ var ON = {
   tab: function (b) { commit(); S.tab = b.dataset.tab; render(); }, ver: function (b) { S.pick = +b.dataset.ver; render(); }, restore: function (b) { var v = +b.dataset.restore; S.pick = null; act("Version " + v + " restored", function () { return st.restore(S.arg, S.as, v); }); },
   fix: function (b) { commit(); act("Fixed", function () { return st.fix(S.arg, S.as, b.dataset.fix); }); },
   fact: function (b) { var t = $("#tx"), i = t.selectionStart; t.setRangeText(b.dataset.fact, i, t.selectionEnd, "end"); t.focus(); live(); },
-  suggest: function (b) { act("Claude drafted a post", function () { var v = st.suggest(b.dataset.suggest, S.as); location.hash = "#post/" + v.id; }); },
+  suggest: function (b) { act("Post drafted", function () { var v = st.suggest(b.dataset.suggest, S.as); location.hash = "#post/" + v.id; }); },
   how: function (b) { act("Closed", function () { return st.closeFix(b.dataset.id, S.as, b.dataset.how); }); },
   accept: function (b) { var x = openProposals().filter(function (p) { return p.post === b.dataset.accept; })[0]; act(title(x.post) + " moved to " + when(PL.ab(x.to)), function () { st.schedule(x.post, S.as, x.to[0], x.to[1]); x.status = "accepted"; }); },
   decline: function (b) { var x = openProposals().filter(function (p) { return p.post === b.dataset.decline; })[0]; act("Kept at " + when(PL.ab(x.from)), function () { x.status = "declined"; }); },
+  learn: function (b) { ban(b.dataset.learn); }, pass: function (b) { act("“" + b.dataset.pass + "” stays allowed", function () { return st.passRule(S.as, b.dataset.pass); }); },
   unban: function (b) { act("“" + b.dataset.unban + "” is allowed again", function () { st.banned = st.banned.filter(function (w) { return w !== b.dataset.unban; }); st._log(S.as, "allowed a word", { word: b.dataset.unban }); }); },
   copyfix: function (b) {
     var t = st.correction(st.fixes.filter(function (f) { return f.id === b.dataset.copyfix; })[0]), file = function () { save("cadence-correction.txt", "text/plain", t); toast("Correction saved as a file"); };
@@ -110,6 +111,7 @@ document.addEventListener("click", function (e) {
 });
 document.addEventListener("change", function (e) {
   var t = e.target, o = S.plan && S.plan.opts;
+  if (t.dataset.story !== undefined) { S.story = t.value || null; return render(); }
   if (!o) return;
   if (t.dataset.move) { toggle(S.plan.skip, t.dataset.move); return render(); }
   if (t.dataset.ck) { o[t.dataset.ck] = t.checked; }
@@ -121,22 +123,31 @@ document.addEventListener("change", function (e) {
 document.addEventListener("submit", function (e) {
   var f = e.target, v = new FormData(f), k = f.dataset.form; e.preventDefault();
   if (k === "pause") { var ch = v.getAll("ch"), why = v.get("why"); closePop(); act("Sending paused", function () { return st.pause(S.as, ch, why); }); }
-  if (k === "new") { closePop(); act("Draft created", function () { var p = st.create(S.as, v.get("channel"), v.get("angle"), v.get("text"), null, null); location.hash = "#post/" + p.id; }); }
+  if (k === "new") { closePop(); act("Draft created", function () { var p = st.create(S.as, v.get("channel"), v.get("angle"), v.get("text"), null, null, v.get("story")); location.hash = "#post/" + p.id; }); }
+  if (k === "article") {
+    var made, was = snap();
+    try { made = st.addStory(S.as, v.get("title"), v.get("url"), v.get("text"), D.users[S.as].name); } catch (x) { if (!(x instanceof Denied)) throw x; $("#art-err").textContent = sentence(x.message); return; }
+    S.undo.push({ label: "Article added", before: was }); closePop(); toast(n(made.claims, "claim") + " found, " + n(made.posts.length, "draft") + " ready", true);
+    if (location.hash === "#source/" + made.id) render(); else location.hash = "#source/" + made.id;
+  }
   if (k === "changes") { act("Sent back to Nora", function () { return st.requestChanges(f.dataset.id, S.as, v.get("note")); }); }
   if (k === "claim") {
     var correct = e.submitter && e.submitter.value === "correct";
     act(function (r) { return (correct ? "Corrected" : "Withdrawn") + ". " + (r.carried && r.carried.length ? n(r.carried.length, "post") + " fixed and back in review, " : "") + (r.pulled.length || !(r.carried && r.carried.length) ? n(r.pulled.length, "post") + " went back, " : "") + n(r.live.length, "published post needs", "published posts need") + " a fix"; }, function () { return correct ? st.correctClaim(f.dataset.id, S.as, v.get("value"), v.get("why"), true) : st.withdrawClaim(f.dataset.id, S.as, v.get("why")); });
   }
   if (k === "ban") {
-    var w = v.get("word").trim().toLowerCase().replace(/\s+/g, " "), hit = (banHits(w) || []).filter(function (p) { return ["in_review", "approved", "scheduled"].indexOf(p.status) >= 0; });
-    act("“" + w + "” is banned" + (hit.length ? ". " + n(hit.length, "post") + " went back to Nora" : ""), function () {
-      if (w.length < 2) throw new Denied("a banned word is 2 to 60 characters");
-      if (st.kit().banned.indexOf(w) >= 0) throw new Denied("already banned");
-      st.banned.push(w); st._log(S.as, "banned a word", { word: w });
-      hit.forEach(function (p) { p.comments.push({ by: "brand kit", text: "“" + w + "” was added to the banned words." }); st._sendBack(p); });
-    });
+    ban(v.get("word").trim().toLowerCase().replace(/\s+/g, " "));
   }
 });
+function ban(w) {
+  var hit = (banHits(w) || []).filter(function (p) { return ["in_review", "approved", "scheduled"].indexOf(p.status) >= 0; });
+  act("“" + w + "” is banned" + (hit.length ? ". " + n(hit.length, "post") + " went back to Nora" : ""), function () {
+    if (w.length < 2) throw new Denied("a banned word is 2 to 60 characters");
+    if (st.kit().banned.indexOf(w) >= 0) throw new Denied("already banned");
+    st.banned.push(w); st._log(S.as, "banned a word", { word: w });
+    hit.forEach(function (p) { p.comments.push({ by: "brand kit", text: "“" + w + "” was added to the banned words." }); st._sendBack(p); });
+  });
+}
 document.addEventListener("input", function (e) {
   if (e.target.id === "tx" || e.target.id === "alt") live();
   if (e.target.name === "value" && $("#impact")) { var f = e.target.form, c = st.ledger.claims.filter(function (x) { return x.id === f.dataset.id; })[0]; $("#impact").innerHTML = impactHtml(c, e.target.value).s; }
