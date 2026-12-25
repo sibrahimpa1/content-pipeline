@@ -22,16 +22,20 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import hashlib
+import json
 import logging
 from zoneinfo import ZoneInfo
 
-from . import brand, model
-from .data import WEEK
-from .platform.adapters import Mock
+from . import brand, drafting, model, story
+from .data import BRAND, WEEK
+from .platform import hooks
+from .platform.adapters import Mock, pick
 from .platform.audit import Audit
 from .platform.auth import Forbidden, Roles
 from .platform.jobs import Jobs, Permanent
 from .platform.store import Store
+from .claims import of
 from .studio import PEAKS, Denied, Studio, engagement, peak_of
 
 log = logging.getLogger("cadence")
@@ -39,14 +43,16 @@ log = logging.getLogger("cadence")
 USERS = {"nora": {"name": "Nora Lind", "role": "Writer"}, "sam": {"name": "Sam Okafor", "role": "Brand lead"},
          "priya": {"name": "Priya Raman", "role": "Legal"}, "omar": {"name": "Omar Haddad", "role": "Admin"}}
 PERMISSIONS = {
-    "week.queue": ["Writer", "Brand lead"], "brand.edit": ["Brand lead"], "proposal.decide": ["Brand lead"], "sending.resume": ["Brand lead", "Admin"],
+    "week.queue": ["Writer", "Brand lead"], "article.add": ["Writer"], "brand.edit": ["Brand lead"], "proposal.decide": ["Brand lead"], "sending.resume": ["Brand lead", "Admin"],
     "report.send": ["Brand lead", "Admin"], "channel.reconnect": ["Admin"], "errors.manage": ["Admin"],
     "settings.edit": ["Admin"], "read": ["Writer", "Brand lead", "Legal", "Admin"], "admin.read": ["Admin"],
 }
 LIMITS = {"metrics_after_hours": (1, 168), "move_threshold": (1.0, 5.0), "max_late_hours": (0.25, 48)}  # number settings and their ranges
 DEFAULT_SETTINGS = {"max_late_hours": 2, "metrics_after_hours": 24, "move_threshold": 1.15, "report_channel": "#marketing", "report_email": "marketing@fieldnote.example"}
 ENV = {"LinkedIn": ["LINKEDIN_ORG_ID", "BUFFER_ACCESS_TOKEN"], "Instagram": ["INSTAGRAM_BUSINESS_ID", "BUFFER_ACCESS_TOKEN"],
-       "X": ["X_API_KEY"], "Slack": ["SLACK_WEBHOOK_URL"], "Email": ["SMTP_URL"], "Claude": ["ANTHROPIC_API_KEY"]}
+       "X": ["X_API_KEY"], "Slack": ["SLACK_WEBHOOK_URL"], "Email": ["SMTP_URL"], "Claude": ["ANTHROPIC_API_KEY"],
+       "Webhook": ["CADENCE_WEBHOOK_URL", "CADENCE_WEBHOOK_SECRET"]}
+LIVE = {"Slack": hooks.SlackHook, "Claude": drafting.Claude, "Webhook": hooks.Webhook}  # the rest is simulated
 CHANNEL = {"linkedin": "LinkedIn", "instagram": "Instagram", "x": "X"}
 BASE_RATE = {"linkedin": 0.045, "instagram": 0.06, "x": 0.02}  # engagement rate at a channel's best hour, 26-week average
 TZ, MONDAY = ZoneInfo(WEEK["tz"]), datetime.datetime.fromisoformat(WEEK["start"])  # slots are hours in the campaign's time zone
@@ -68,6 +74,11 @@ T0 = slot_ts(0, 0)
 def fmt(ts):
     t = datetime.datetime.fromtimestamp(ts, TZ)
     return f"{t:%a} {t.day} {t:%b} {t:%H:%M}"
+
+
+def connect(env):
+    """The adapters a server runs with: live where CADENCE_LIVE=1 and the credentials are there."""
+    return {k: pick(k, ENV[k], Mock(k), LIVE.get(k), env) for k in ENV}
 
 
 class Service:
@@ -95,6 +106,8 @@ class Service:
         self.jobs.handler("metrics.pull")(lambda p, j: self._metrics(p))
         self.jobs.handler("brand.recheck")(lambda p, j: self._recheck(p))
         self.jobs.handler("report.weekly")(lambda p, j: self._report(p))
+        self.jobs.handler("story.draft")(lambda p, j: self._draft_story(p))
+        self.jobs.handler("event.send")(lambda p, j: self.adapters["Webhook"].call("send", **p))
         self.jobs.handler("notify")(lambda p, j: self.adapters[p.get("via", "Slack")].call("send", to=p.get("to"), text=p["text"]))
 
     def _require(self, user, perm):
@@ -160,6 +173,7 @@ class Service:
                     ch = st.ledger["changes"]
                     self.notify(f"{args[0]} changed: {', '.join(out['pulled']) or 'nothing'} went back to the writer, "
                                 + (f"{', '.join(out['carried'])} got the new number and needs approval again, " if out.get("carried") else "") + f"{', '.join(out['live']) or 'nothing'} is already live.", f"notify:claim:{args[0]}:{len(ch)}")
+                    self.event("claim.changed", dict({"claim": args[0], "to": ch[-1]["to"]}, **out), f"{args[0]}:{len(ch)}")
                 if action == "pause":
                     self.notify(f"{USERS[user]['name']} paused sending on {', '.join(CHANNEL[c] for c in out['channels'])}: {out['why']}", f"notify:pause:{out['id']}")
                 return out
@@ -177,6 +191,72 @@ class Service:
         if action == "pause":
             return {"channels": list(args[0]), "why": args[1]}
         return {"note": args[1]} if action in ("request_changes", "withdraw_claim", "close_fix") else {}
+
+    # ---------------------------------------------------------------- articles
+    def add_article(self, user, title, url, text, author="", via=None):
+        """Take in an article. A job reads it and makes the drafts, so a slow model holds nobody up.
+        The same address is only ever taken in once. via: the system that sent it, instead of a person."""
+        if via is None:
+            self._require(user, "article.add")
+        art, who = story.read(title, url, text, author), via or user
+        with self.change() as st:
+            here = next((s for s in st.stories() if s["url"] == art["url"]), None)
+            if here:
+                return {"article": here["id"], "job": None, "duplicate": True}
+            r = self.jobs.enqueue("story.draft", {"article": art, "by": who}, key=f"story:{art['url']}")
+            if not r["duplicate"]:
+                self.audit.record(who, "article.received", f"article:{art['slug']}", {"title": art["title"]}, None if via else USERS[user]["role"])
+        return {"article": None, "job": r["id"], "duplicate": r["duplicate"]}
+
+    def _draft_story(self, pl):
+        art = pl["article"]
+        with self.look() as st:
+            here = next((s for s in st.stories() if s["url"] == art["url"]), None)
+            if here:  # a repeat after a crash
+                return {"article": here["id"], "already": True}
+            new = st.new_story(art)
+            kit = dict(st.kit(), claims=new["claims"], url=art["url"], campaign=art["slug"], units=new["story"]["units"], quoted_people=BRAND["quoted_people"] + new["story"]["people"])
+        ask = {"article": art, "rules": {k: kit[k] for k in ("product", "channels", "banned", "absolute", "competitors")}}
+        out = self.adapters["Claude"].call("draft", **ask)  # outside the transaction: it takes a while
+        found = story.problems(out, art, kit) if out.get("posts") else []
+        if found:  # one more try, with what the checks said
+            again = self.adapters["Claude"].call("draft", previous=out, problems=found, **ask)
+            if again.get("posts") and len(story.accept(again, art, kit)["posts"]) >= len(story.accept(out, art, kit)["posts"]):
+                out = again
+        written = story.accept(out, art, kit) if out.get("posts") else None
+        with self.change() as st:
+            if any(s["url"] == art["url"] for s in st.stories()):
+                return {"already": True}
+            r = st.take_story(pl["by"], art, written)
+            self.audit.record(pl["by"], "article.added", f"article:{r['id']}", {k: r[k] for k in ("claims", "key_points", "posts", "by")}, USERS.get(pl["by"], {}).get("role"))
+            self.notify(f"New article “{art['title']}”: {len(r['posts'])} drafts are ready.", f"notify:article:{r['id']}")
+            self.event("article.added", {"article": r["id"], "url": art["url"], "posts": r["posts"]}, r["id"])
+        return r
+
+    def create_once(self, user, key, *args):
+        """Create a post, once per key: a client that repeats a request gets the post it already made."""
+        if not key:
+            return self.act(user, "create", *args)
+        rid, want, refused = f"{user}:{key}", hashlib.sha256(json.dumps(args).encode()).hexdigest(), None
+        with self.s.tx():
+            seen = self.s.get("idempotency", rid)
+            if seen:
+                if seen["request"] != want:
+                    raise ValueError("this Idempotency-Key was used for a different post")
+                with self.look() as st:
+                    return st.view(seen["post"])
+            try:
+                out = self.act(user, "create", *args)
+                self.s.put("idempotency", rid, {"post": out["id"], "request": want})
+                return out
+            except Denied as e:  # let the refusal reach the audit log before it is raised
+                refused = e
+        raise refused
+
+    def event(self, kind, data, ref):
+        """Tell the client's other systems, through a signed webhook with retries."""
+        if "Webhook" in self.adapters:
+            self.jobs.enqueue("event.send", {"id": f"{kind}:{ref}", "type": kind, "at": self.now(), "data": data}, key=f"event:{kind}:{ref}")
 
     # ---------------------------------------------------------------- plans
     PLAN_PERMISSION = "week.queue"
@@ -269,9 +349,9 @@ class Service:
 
     def _why_not(self, p, slot):
         """Why a post that is due may not go out after all, and the status it goes back to."""
-        if not all(r in p["approvals"] and p["approvals"][r]["version"] == p["version"] for r in brand.requires(p, self.studio.kit())):
+        if not all(r in p["approvals"] and p["approvals"][r]["version"] == p["version"] for r in brand.requires(p, self.studio.kit(p))):
             return "its approvals don't match the current version", "changes_requested"
-        if any(i["severity"] == "block" for i in brand.check(p, self.studio.kit())):
+        if any(i["severity"] == "block" for i in brand.check(p, self.studio.kit(p))):
             return "it breaks a brand rule added after it was approved", "changes_requested"
         d, h = self.slot_now()
         early = next((why for until, why in self.studio._gates(p) if d * 24 + h < until), None)
@@ -301,6 +381,7 @@ class Service:
                 st._log("publisher", "held", post=p["id"], why=why)
                 self.audit.record("publisher", "post.held", f"post:{p['id']}", {"why": why})
                 self.notify(f"{p['id']} was held at send time: {why}.", f"notify:held:{p['id']}-v{p['version']}@{pl['slot'][0]}-{pl['slot'][1]}")
+                self.event("post.held", {"post": p["id"], "why": why}, f"{p['id']}-v{p['version']}@{pl['slot'][0]}-{pl['slot'][1]}")
                 return {"held": why}
             key = p["sending"] = f"{p['id']}-v{p['version']}"
             channel, parts = p["channel"], st.view(p["id"]).get("thread") or [p["text"]]
@@ -334,6 +415,7 @@ class Service:
             st.outbox.append({"idempotency_key": key, "post": p["id"], "status": "sent", "attempt": job["attempts"], "at": self.now(), "channel": channel, "parts": parts})
             st._log("publisher", "published", post=p["id"], attempts=job["attempts"])
             self.audit.record("publisher", "post.published", f"post:{p['id']}", {"key": key, "attempt": job["attempts"]})
+            self.event("post.published", {"post": p["id"], "article": of(p), "channel": channel, "key": key}, key)
             d, h = pl["slot"]
             self.s.put("sent", p["id"], {"post": p["id"], "channel": channel, "slot": [d, h], "due": slot_ts(d, h), "at": self.now(),
                                          "attempts": job["attempts"], "key": key, "parts": len(parts)}, status="sent")
@@ -445,6 +527,17 @@ class Service:
             self.audit.record(user, "brand.banned_added", "brand:banned", {"word": word, "why": why}, USERS[user]["role"])
             return self.jobs.enqueue("brand.recheck", {"word": word, "by": user, "why": why}, key=f"recheck:banned:{word}")
 
+    def decide_rule(self, user, word, accept):
+        """A rule learned from review: ban the wording, or never suggest it again."""
+        self._require(user, "brand.edit")
+        with self.change() as st:
+            if word not in [r["word"] for r in st.learned_rules()]:
+                raise KeyError(word)
+            if accept:
+                return self.add_banned(user, word, "Learned from review.")
+            self.audit.record(user, "brand.rule_declined", "brand:banned", {"word": word}, USERS[user]["role"])
+            return st.pass_rule(user, word)
+
     def _recheck(self, pl):
         with self.change():
             return self._pull_back(pl)
@@ -481,7 +574,7 @@ class Service:
         rows = [r for r in res.values()]
         avg = round(sum(r["ratio"] for r in rows) / len(rows), 2) if rows else None
         best = max(rows, key=lambda r: r["ratio"]) if rows else None
-        kp = {k["id"]: sorted({posts[s["post"]]["channel"] for s in sent if any(a.lower() in posts[s["post"]]["text"].lower() for a in k["anchors"])}) for k in self.studio.ledger["key_points"]}
+        kp = {k["id"]: sorted({posts[s["post"]]["channel"] for s in sent if k["id"] in self.studio.covers(posts[s["post"]])}) for k in self.studio.ledger["key_points"]}
         held = sorted(p["id"] for p in posts.values() if any(c["by"] in ("publisher", "brand kit", "claims") for c in p["comments"]))
         rep = {"week": pl["week"], "published": len(sent), "reach": reach, "vs_forecast": avg, "best": best and best["post"],
                "held": held, "key_points": kp, "unpublished": [p["id"] for p in posts.values() if p["status"] not in ("published",)], "at": self.now()}

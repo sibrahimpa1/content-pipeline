@@ -90,7 +90,7 @@ def test_weekly_report_once(run):
 
 def test_audit_chain_and_jobs(run):
     assert run.audit.verify()["ok"]
-    assert run.jobs.counts() == {"done": 22}  # the report is one message job per destination
+    assert run.jobs.counts() == {"done": 22 + len([j for j in run.jobs.list() if j["kind"] == "event.send"])}  # the report is one message job per destination
 
 
 def test_queue_twice_queues_nothing_new():

@@ -8,8 +8,10 @@ Requests carry `Authorization: Bearer <token>`. CADENCE_DEV=1 accepts an X-User 
 local use only. A worker thread runs due jobs; stop the server and it finishes the job in hand.
 
     GET  /healthz, /readyz                       alive; database and worker fine
-    GET  /api/posts                              every post with its checks, approvals and slot
-    POST /api/posts {channel, angle, text}       a new post (writer)
+    GET  /api/posts?status&channel&article&q&limit&offset   posts with their checks, approvals and slot; X-Total-Count
+    POST /api/posts {channel, angle, text}       a new post (writer); an Idempotency-Key header makes a repeat safe
+    GET  /api/articles; POST /api/articles {title, url, text}   take in an article; a job makes the drafts
+    POST /hooks/article {title, url, text}       the same from a CMS, signed (platform/hooks.py), no token
     PUT  /api/posts/{id} {text, alt, version}    edit (writer); refused if version is no longer the current one
     POST /api/posts/{id}/restore {version}; GET /api/posts/{id}/diff?a=1&b=3
     POST /api/posts/{id}/submit|approve          the review flow; approve takes the {version} that was read
@@ -25,6 +27,8 @@ local use only. A worker thread runs due jobs; stop the server and it finishes t
     POST /api/live-fixes/{id} {how}              close a published post that stated a corrected claim
     POST /api/week/queue                         queue a publish job per scheduled post, held to its slot
     POST /api/brand/banned {word, why}           ban a word; every post in flight is rechecked
+    GET  /api/brand/banned/preview?word=x        the posts that ban would touch; nothing changes
+    GET  /api/brand/suggestions; POST {word, accept}   wording reviewers keep having removed
     GET  /api/results, /api/proposals, /api/reports
     POST /api/proposals/{id}/accept|decline
     POST /api/channels/{name}/reconnect          after a channel token expired; retries its dead jobs
@@ -39,21 +43,25 @@ import threading
 from typing import Any, List, Literal, Optional
 
 try:
-    from fastapi import Depends, FastAPI, HTTPException, Request
+    from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
     from fastapi.responses import JSONResponse, Response
-    from pydantic import BaseModel, Field, StrictInt
+    from pydantic import BaseModel, Field, StrictInt, ValidationError
 except ImportError:  # pragma: no cover
     FastAPI = None
 
 from . import exports
+from .claims import of
 from .data import BRAND
+from .platform import hooks
 from .platform.auth import Forbidden, Tokens
 from .platform.store import Conflict
-from .service import Service
+from .service import Service, connect
 from .studio import Denied
 
 log = logging.getLogger("cadence.api")
 MAX_BODY = 64 * 1024
+MAX_ARTICLE = 256 * 1024
+ARTICLE_PATHS = ("/api/articles", "/hooks/article")
 HEADERS = {"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
            "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'"}
 
@@ -79,7 +87,18 @@ if FastAPI:
         angle: str = Field(min_length=1, max_length=120)
         text: str = Field(min_length=1, max_length=5000)
         image: Optional[str] = Field(None, max_length=200, pattern=r"^[\w.-]+$")
+        article: Optional[str] = Field(None, max_length=20)
         alt: Optional[str] = Field(None, max_length=1000)
+
+    class Article(BaseModel):
+        title: str = Field(min_length=1, max_length=400)
+        url: str = Field(min_length=1, max_length=400)
+        text: str = Field(min_length=1, max_length=60000)
+        author: str = Field("", max_length=200)
+
+    class Rule(BaseModel):
+        word: str = Field(min_length=1, max_length=200)
+        accept: bool
 
     class Seen(BaseModel):
         version: Optional[StrictInt] = None  # the version the reviewer read
@@ -151,14 +170,14 @@ class BodyLimit:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        body, more = b"", True
+        body, more, limit = b"", True, MAX_ARTICLE if scope["path"] in ARTICLE_PATHS else self.limit
         while more:
             m = await receive()
             if m["type"] == "http.disconnect":
                 return
             body += m.get("body", b"")
             more = m.get("more_body", False)
-            if len(body) > self.limit:
+            if len(body) > limit:
                 return await JSONResponse({"detail": "The request is too large."}, 413, HEADERS)(scope, receive, send)
         sent = False
 
@@ -171,8 +190,9 @@ class BodyLimit:
         await self.app(scope, replay, send)
 
 
-def make_app(svc, tokens=None, dev=False, worker=None):
+def make_app(svc, tokens=None, dev=False, worker=None, hook_secret=None, limiter=None):
     from .platform.logs import RECENT
+    limiter = limiter or hooks.Limiter()
 
     @contextlib.asynccontextmanager
     async def life(_app):
@@ -206,8 +226,17 @@ def make_app(svc, tokens=None, dev=False, worker=None):
         log.info("not found", extra={"ctx": {"path": request.url.path, "key": str(exc)}})
         return JSONResponse({"detail": "Not found."}, 404)
 
+    def pace(who):
+        wait = limiter.take(who)
+        if wait:
+            raise HTTPException(429, "Too many requests.", {"Retry-After": str(wait)})
+
+    def address(request):
+        return f"ip:{request.client.host if request.client else ''}"
+
     def caller(request: Request):
         user = (tokens.user(request.headers.get("authorization")) if tokens else None) or (request.headers.get("x-user") if dev else None)
+        pace(user or address(request))
         if not user:
             raise HTTPException(401, "Send a valid bearer token.", {"WWW-Authenticate": "Bearer"})
         svc.roles.require(user, "read")
@@ -231,13 +260,45 @@ def make_app(svc, tokens=None, dev=False, worker=None):
         return JSONResponse({"ok": ok}, 200 if ok else 503)
 
     @app.get("/api/posts")
-    def posts(user: str = Depends(caller)):
+    def posts(response: Response, status: Optional[str] = None, channel: Optional[str] = None, article: Optional[str] = None, q: str = Query("", max_length=200),
+              limit: int = Query(200, ge=1, le=200), offset: int = Query(0, ge=0), user: str = Depends(caller)):
+        find = q.strip().lower()
         with svc.look() as st:
-            return [st.view(p) for p in sorted(st.posts)]
+            ids = [i for i in sorted(st.posts) for p in [st.posts[i]] if status in (None, p["status"]) and channel in (None, p["channel"]) and article in (None, of(p))
+                   and find in f"{p['angle']} {p['text']}".lower()]
+            response.headers["X-Total-Count"] = str(len(ids))
+            return [st.view(i) for i in ids[offset:offset + limit]]
+
+    @app.get("/api/articles")
+    def articles(user: str = Depends(caller)):
+        with svc.look() as st:
+            return [{"id": s["id"], "title": s["source"]["title"], "url": s["url"], "campaign": s["slug"], "claims": sum(of(c) == s["id"] for c in st.ledger["claims"]),
+                     "key_points": [dict(k, posts=[p for p in sorted(st.posts) if k["id"] in st.covers(st.posts[p])]) for k in st.ledger["key_points"] if of(k) == s["id"]],
+                     "posts": [p for p in sorted(st.posts) if of(st.posts[p]) == s["id"]]} for s in st.stories()]
+
+    @app.post("/api/articles", status_code=202)
+    def add_article(body: Article, user: str = Depends(caller)):
+        return svc.add_article(user, body.title, body.url, body.text, body.author)
+
+    async def signed(request: Request):
+        """The body of a webhook whose signature holds. A bad one learns nothing about why."""
+        pace(address(request))
+        body = await request.body()
+        if not hooks.verify(hook_secret, request.headers.get("x-cadence-timestamp"), request.headers.get("x-cadence-signature"), body, svc.now()):
+            raise HTTPException(401, "The signature doesn't match.")
+        return body
+
+    @app.post("/hooks/article", status_code=202)
+    def hook(body: bytes = Depends(signed)):
+        try:
+            a = Article.model_validate_json(body)
+        except ValidationError as e:
+            raise HTTPException(422, [{"loc": list(x["loc"]), "msg": x["msg"]} for x in e.errors()])
+        return svc.add_article(None, a.title, a.url, a.text, a.author, via="cms")
 
     @app.post("/api/posts", status_code=201)
-    def create(body: New, user: str = Depends(caller)):
-        return svc.act(user, "create", body.channel, body.angle, body.text, body.image, body.alt)
+    def create(body: New, user: str = Depends(caller), idempotency_key: Optional[str] = Header(None, max_length=100)):
+        return svc.create_once(user, idempotency_key, body.channel, body.angle, body.text, body.image, body.alt, body.article)
 
     @app.get("/api/posts/{pid}/diff")
     def diff(pid: str, a: int, b: int, user: str = Depends(caller)):
@@ -333,6 +394,20 @@ def make_app(svc, tokens=None, dev=False, worker=None):
     def banned(body: Word, user: str = Depends(caller)):
         return svc.add_banned(user, body.word, body.why)
 
+    @app.get("/api/brand/banned/preview")
+    def ban_preview(word: str = Query(min_length=2, max_length=60), user: str = Depends(caller)):
+        with svc.look() as st:
+            return st.ban_hits(word)
+
+    @app.get("/api/brand/suggestions")
+    def suggestions(user: str = Depends(caller)):
+        with svc.look() as st:
+            return st.learned_rules()
+
+    @app.post("/api/brand/suggestions")
+    def decide_rule(body: Rule, user: str = Depends(caller)):
+        return svc.decide_rule(user, body.word, body.accept)
+
     @app.get("/api/week.ics")
     def week_ics(user: str = Depends(caller)):
         with svc.look() as st:
@@ -373,8 +448,8 @@ def make_app(svc, tokens=None, dev=False, worker=None):
         return svc.jobs.run_due()
 
     @app.get("/api/jobs")
-    def jobs(user: str = Depends(admin)):
-        return svc.jobs.list(limit=200)
+    def jobs(status: Optional[str] = None, before: Optional[int] = None, limit: int = Query(200, ge=1, le=200), user: str = Depends(admin)):
+        return svc.jobs.list(status, limit, before)
 
     @app.get("/api/errors")
     def errors(user: str = Depends(admin)):
@@ -393,8 +468,8 @@ def make_app(svc, tokens=None, dev=False, worker=None):
         return {"key": k, "value": svc.s.setting(k)}
 
     @app.get("/api/audit")
-    def audit(user: str = Depends(admin)):
-        return {"entries": svc.audit.entries(limit=200), "verify": svc.audit.verify()}
+    def audit(actor: Optional[str] = None, target: Optional[str] = None, before: Optional[int] = None, limit: int = Query(200, ge=1, le=200), user: str = Depends(admin)):
+        return {"entries": svc.audit.entries(target, limit, actor, before), "verify": svc.audit.verify()}
 
     @app.get("/api/logs")
     def logs(user: str = Depends(admin)):
@@ -416,8 +491,8 @@ def _service(env=os.environ):
     if not tokens.hashes and not dev:
         raise SystemExit("Set CADENCE_TOKENS (python -m cadence token <user>), or CADENCE_DEV=1 on your own machine.")
     setup(stream=sys.stderr)
-    svc = Service(store=Store(env.get("CADENCE_DB", "var/service.db")))
-    return make_app(svc, tokens, dev, Worker(svc))
+    svc = Service(store=Store(env.get("CADENCE_DB", "var/service.db")), adapters=connect(env))
+    return make_app(svc, tokens, dev, Worker(svc), env.get("CADENCE_HOOK_SECRET"), hooks.Limiter(int(env.get("CADENCE_RATE") or 240)))
 
 
 app = _service() if FastAPI and os.environ.get("CADENCE_SERVICE") == "1" else None

@@ -1,3 +1,7 @@
+import sqlite3
+
+import sqlite3
+
 import pytest
 
 from cadence.platform.adapters import Mock
@@ -72,6 +76,9 @@ def test_audit_chain_detects_tampering(env):
     for i in range(3):
         a.record("u1", "approve", f"doc:{i}", {"n": i}, role="lead")
     assert a.verify()["ok"]
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        s.x("DELETE FROM audit WHERE seq=2")
+    s.x("DROP TRIGGER audit_no_update")  # someone with the file and time to spare
     s.x("UPDATE audit SET detail='{\"n\": 9}' WHERE seq=2")
     assert a.verify() == {"ok": False, "broken_at": 2}
 

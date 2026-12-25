@@ -48,10 +48,12 @@ class Jobs:
         d["result"] = json.loads(d["result"]) if d["result"] else None
         return d
 
-    def list(self, status=None, limit=200):
-        q, a = "SELECT * FROM jobs", []
+    def list(self, status=None, limit=200, before=None):
+        q, a = "SELECT * FROM jobs WHERE 1=1", []
         if status:
-            q, a = q + " WHERE status=?", [status]
+            q, a = q + " AND status=?", a + [status]
+        if before is not None:
+            q, a = q + " AND id<?", a + [before]
         return [self._row(r) for r in self.s.x(q + " ORDER BY id DESC LIMIT ?", a + [limit]).fetchall()]
 
     def counts(self):

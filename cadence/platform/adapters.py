@@ -40,11 +40,14 @@ class Mock(Adapter):
 class Live(Adapter):
     """Base for a real client: refuses to run until its credentials are set."""
 
-    def __init__(self, name, env):
-        self.name, self.env = name, tuple(env)
+    def __init__(self, name, env, values=None):
+        self.name, self.env, self.values = name, tuple(env), os.environ if values is None else values
+
+    def get(self, key):
+        return self.values.get(key) or ""
 
     def missing(self):
-        return [e for e in self.env if not os.environ.get(e)]
+        return [e for e in self.env if not self.get(e)]
 
     def call(self, op, **kw):
         if self.missing():
@@ -58,8 +61,9 @@ class Live(Adapter):
         return {"name": self.name, "mode": "live", "configured": not self.missing(), "needs": list(self.env)}
 
 
-def pick(name, env, mock, live_cls=None):
-    """Live client when PRODUCT_LIVE=1 and its credentials exist, otherwise the mock."""
-    if os.environ.get("PRODUCT_LIVE") == "1" and live_cls and all(os.environ.get(e) for e in env):
-        return live_cls(name, env)
+def pick(name, env, mock, live_cls=None, values=None):
+    """Live client when CADENCE_LIVE=1 and its credentials exist, otherwise the mock."""
+    values = os.environ if values is None else values
+    if values.get("CADENCE_LIVE") == "1" and live_cls and all(values.get(e) for e in env):
+        return live_cls(name, env, values)
     return mock

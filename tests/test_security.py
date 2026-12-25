@@ -5,6 +5,7 @@ import logging
 import pytest
 
 from cadence.platform.auth import Tokens
+from cadence.platform.hooks import Limiter
 from cadence.platform.logs import JsonFormatter
 
 pytest.importorskip("fastapi")
@@ -21,7 +22,7 @@ SPEC = ",".join(f"{u}:{h}" for u, (_, h) in TOK.items())
 @pytest.fixture
 def api():
     svc, clock, _ = make()
-    c = TestClient(make_app(svc, Tokens(SPEC)), raise_server_exceptions=False)
+    c = TestClient(make_app(svc, Tokens(SPEC), limiter=Limiter(10 ** 6)), raise_server_exceptions=False)
     c.svc = svc
     return c
 

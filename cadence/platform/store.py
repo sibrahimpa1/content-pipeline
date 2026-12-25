@@ -1,4 +1,4 @@
-"""SQLite store. One schema file, applied in order; the same SQL runs on Postgres with the
+"""SQLite store. Numbered migrations, applied in order; the same SQL runs on Postgres with the
 types noted in schema comments. Records are JSON documents in typed collections, so each product
 keeps its own domain model and still gets history, search by status and a single backup file."""
 import contextlib
@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 
-SCHEMA = [
+BASE = [
     """CREATE TABLE IF NOT EXISTS records (
         collection TEXT NOT NULL, id TEXT NOT NULL, status TEXT, data TEXT NOT NULL,
         version INTEGER NOT NULL DEFAULT 1, created_at REAL NOT NULL, updated_at REAL NOT NULL,
@@ -24,8 +24,25 @@ SCHEMA = [
         seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, actor TEXT NOT NULL, role TEXT,
         action TEXT NOT NULL, target TEXT, detail TEXT, prev_hash TEXT NOT NULL, hash TEXT NOT NULL)""",
     "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at REAL NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)",
 ]
+
+
+def _base(db):
+    for sql in BASE:  # databases from before migrations were numbered already have these
+        db.execute(sql)
+
+
+def _leases(db):
+    if "lease_until" not in {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}:
+        db.execute("ALTER TABLE jobs ADD COLUMN lease_until REAL")
+
+
+def _append_only(db):
+    for op in ("UPDATE", "DELETE"):
+        db.execute(f"CREATE TRIGGER audit_no_{op.lower()} BEFORE {op} ON audit BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END")
+
+
+MIGRATIONS = [_base, _leases, _append_only]  # number n is MIGRATIONS[n - 1]; add to the end, never change one that shipped
 
 
 class Conflict(Exception):
@@ -70,12 +87,12 @@ class Store:
 
     def migrate(self):
         with self.tx():
-            for sql in SCHEMA:
-                self.db.execute(sql)
-            if "lease_until" not in {r["name"] for r in self.db.execute("PRAGMA table_info(jobs)")}:
-                self.db.execute("ALTER TABLE jobs ADD COLUMN lease_until REAL")  # databases made before leases
-            if not self.db.execute("SELECT 1 FROM schema_version").fetchone():
-                self.db.execute("INSERT INTO schema_version VALUES (?)", (len(SCHEMA),))
+            at = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if at > len(MIGRATIONS):
+                raise RuntimeError(f"this database is at version {at}, newer than this program ({len(MIGRATIONS)})")
+            for step in MIGRATIONS[at:]:
+                step(self.db)
+            self.db.execute(f"PRAGMA user_version = {len(MIGRATIONS)}")
 
     def x(self, sql, args=()):
         with self.lock:

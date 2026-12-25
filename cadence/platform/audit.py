@@ -26,10 +26,11 @@ class Audit:
                      (at, actor, role, action, target, d, prev, h))
             return h
 
-    def entries(self, target=None, limit=200):
-        q, a = "SELECT * FROM audit", []
-        if target:
-            q, a = q + " WHERE target=?", [target]
+    def entries(self, target=None, limit=200, actor=None, before=None):
+        q, a = "SELECT * FROM audit WHERE 1=1", []
+        for sql, v in ((" AND target=?", target), (" AND actor=?", actor), (" AND seq<?", before)):
+            if v is not None:
+                q, a = q + sql, a + [v]
         rows = self.s.x(q + " ORDER BY seq DESC LIMIT ?", a + [limit]).fetchall()
         return [dict(r, detail=json.loads(r["detail"])) for r in rows]
 
