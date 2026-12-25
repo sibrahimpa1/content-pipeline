@@ -52,6 +52,17 @@ def test_without_a_usable_answer_the_article_speaks_for_itself():
         assert len(mine) >= 3 and {p["drafted_by"] for p in mine} == {"article"}
 
 
+def test_a_refused_key_does_not_cost_the_article():
+    svc, _, _ = make()
+
+    def refuse(**kw):
+        raise Permanent("Claude answered 401")
+    svc.adapters["Claude"] = Mock("Claude", {"draft": refuse})
+    svc.add_article("nora", *A)
+    svc.jobs.run_due()
+    assert {p["drafted_by"] for p in svc.studio.posts.values() if p.get("story")} == {"article"}
+
+
 def test_an_article_is_taken_in_once_even_when_the_model_is_down_first():
     svc, clock, _ = make()
     svc.adapters["Claude"].fail_next(2)

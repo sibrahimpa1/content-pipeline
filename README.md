@@ -48,7 +48,7 @@ docker compose up --build       # http://localhost:8007
 
 Requests need `Authorization: Bearer <token>`. The routes are listed at the top of [`cadence/api.py`](cadence/api.py).
 
-To draft with Claude (Python 3.10 or later), run `pip install anthropic`, then set `CADENCE_LIVE=1` and `ANTHROPIC_API_KEY`. The model is Claude Opus 5.6, which needs 30-day data retention. If it declines a request, a fallback model answers.
+To draft with Claude (Python 3.10 or later), run `pip install anthropic` (the Docker image has it), then set `CADENCE_LIVE=1` and `ANTHROPIC_API_KEY`. The model is Claude Opus 5.6, which needs 30-day data retention. If it declines a request, a fallback model answers.
 
 A CMS sends `POST /hooks/article` with `X-Cadence-Timestamp` and `X-Cadence-Signature: sha256=<HMAC of timestamp + "." + body>`, signed with `CADENCE_HOOK_SECRET`. Events go out the same way to `CADENCE_WEBHOOK_URL`: article added, post published, post held, claim changed.
 

@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 WORKDIR /app
 COPY requirements-service.txt .
-RUN pip install --no-cache-dir -r requirements-service.txt
+RUN pip install --no-cache-dir -r requirements-service.txt "anthropic>=2.25,<3"
 COPY cadence ./cadence
 RUN useradd --system --uid 10001 cadence && mkdir -p /app/var && chown cadence /app/var
 USER cadence

@@ -217,10 +217,10 @@ class Service:
             new = st.new_story(art)
             kit = dict(st.kit(), claims=new["claims"], url=art["url"], campaign=art["slug"], units=new["story"]["units"], quoted_people=BRAND["quoted_people"] + new["story"]["people"])
         ask = {"article": art, "rules": {k: kit[k] for k in ("product", "channels", "banned", "absolute", "competitors")}}
-        out = self.adapters["Claude"].call("draft", **ask)  # outside the transaction: it takes a while
+        out = self._ask_claude(**ask)  # outside the transaction: it takes a while
         found = story.problems(out, art, kit) if out.get("posts") else []
         if found:  # one more try, with what the checks said
-            again = self.adapters["Claude"].call("draft", previous=out, problems=found, **ask)
+            again = self._ask_claude(previous=out, problems=found, **ask)
             if again.get("posts") and len(story.accept(again, art, kit)["posts"]) >= len(story.accept(out, art, kit)["posts"]):
                 out = again
         written = story.accept(out, art, kit) if out.get("posts") else None
@@ -232,6 +232,14 @@ class Service:
             self.notify(f"New article “{art['title']}”: {len(r['posts'])} drafts are ready.", f"notify:article:{r['id']}")
             self.event("article.added", {"article": r["id"], "url": art["url"], "posts": r["posts"]}, r["id"])
         return r
+
+    def _ask_claude(self, **ask):
+        """An outage is retried by the job. A refusal that won't change (no package, a bad key) must not cost the article."""
+        try:
+            return self.adapters["Claude"].call("draft", **ask)
+        except Permanent as e:
+            log.warning("drafting without Claude: %s", e)
+            return {}
 
     def create_once(self, user, key, *args):
         """Create a post, once per key: a client that repeats a request gets the post it already made."""
